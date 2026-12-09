@@ -1347,6 +1347,8 @@ export interface PluginIssueDocumentsClient {
     title?: string;
     format?: string;
     changeSummary?: string;
+    /** Latest revision read by the caller; required when updating. */
+    baseRevisionId?: string;
   }): Promise<IssueDocument>;
 
   /**
@@ -1657,6 +1659,7 @@ export interface PluginIssuesClient {
       reason?: string;
       contextSource?: string;
       idempotencyKey?: string | null;
+      expectedAssigneeAgentId?: string | null;
     } & PluginIssueMutationActor,
   ): Promise<PluginIssueWakeupResult>;
   requestWakeups(
