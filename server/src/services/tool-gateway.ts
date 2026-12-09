@@ -209,6 +209,14 @@ import {
 import { extendApprovedExecutionWaitDeadline } from "./approved-execution-wait.js";
 
 const DEFAULT_SESSION_TTL_MS = 15 * 60 * 1000;
+// Lokaler Patch Path to AI (08.12.2026): Freigaben im Ticket gelten sieben Tage statt einer
+// Stunde. Mail-Antworten liegen oft einen halben Tag, bis Yves sie freigibt; eine Karte, die
+// nach einer Stunde verfällt, stapelt sich sonst im Ticket. Überschreibbar mit
+// PAPERCLIP_TOOL_ACTION_REQUEST_TTL_MS.
+const TOOL_ACTION_REQUEST_TTL_MS = (() => {
+  const value = Number(process.env.PAPERCLIP_TOOL_ACTION_REQUEST_TTL_MS);
+  return Number.isFinite(value) && value >= 60_000 ? Math.floor(value) : 7 * 24 * 60 * 60 * 1000;
+})();
 const MAX_SESSION_TTL_MS = 60 * 60 * 1000;
 const DEFAULT_TOOL_TIMEOUT_MS = 10_000;
 
@@ -2587,7 +2595,7 @@ export function createToolGatewayService(
       );
     }
     const actionRequest = input.actionRequest;
-    const expiresAt = new Date(Date.now() + 60 * 60 * 1000);
+    const expiresAt = new Date(Date.now() + TOOL_ACTION_REQUEST_TTL_MS);
 
     let signedArguments: ReturnType<typeof signToolArguments>;
     try {
@@ -2738,9 +2746,12 @@ export function createToolGatewayService(
                 : input.tool.risk === "destructive"
                   ? "destructive"
                   : "write",
+            // Lokaler Patch Path to AI: "Always allow" nur für lesende Werkzeuge. Ein Fehlklick
+            // auf schreibenden Werkzeugen (Mail senden) höbe die Freigabe für alle Folgeaufrufe auf.
             ...(!formalApprovalId &&
             input.session.agentId &&
-            input.tool.connectionId
+            input.tool.connectionId &&
+            input.tool.risk === "read"
               ? {
                   rememberActionScope: `This agent may use this action with different arguments on this connection${input.session.projectId ? " within this project" : ""}.`,
                 }
@@ -9816,7 +9827,7 @@ export function createToolGatewayService(
             canonicalArgumentsSummary: argumentValidation.summary,
             signedArguments,
             previewMarkdown,
-            expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+            expiresAt: new Date(Date.now() + TOOL_ACTION_REQUEST_TTL_MS),
             updatedAt: new Date(),
           })
           .where(eq(toolActionRequests.id, pendingActionRequest.id)));

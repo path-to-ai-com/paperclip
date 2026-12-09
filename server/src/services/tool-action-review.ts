@@ -159,6 +159,9 @@ export async function commitToolActionReview(
     if (input.rememberAction) {
       if (input.decision !== "approved")
         throw conflict("Only an approval can remember permission");
+      // Lokaler Patch Path to AI: dauerhafte Erlaubnis nur für lesende Werkzeuge.
+      if (invocation.riskLevel && invocation.riskLevel !== "read")
+        throw conflict("Only read-only tools can be allowed permanently");
       await toolAccessPolicyService(
         tx as unknown as Db,
       ).createTrustRuleFromActionRequest({
