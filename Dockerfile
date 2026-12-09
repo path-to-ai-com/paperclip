@@ -185,13 +185,31 @@ WORKDIR /app
 # the app copy changes on every commit — ordered the other way around, this
 # (the single most expensive layer: four CLI toolchains + apt, per arch) can
 # never hit the layer cache and rebuilds on every build.
+# Chromium system dependencies for the vendored Playwright browser, required by
+# the ecom-audit safe-screenshot wrapper. Package list taken verbatim from
+# `playwright install-deps chromium` on Debian 13 trixie.
 RUN echo "cli-tools-epoch: ${CLI_TOOLS_CACHE_EPOCH}" \
   && npm install --global --omit=dev @anthropic-ai/claude-code@latest @openai/codex@latest opencode-ai @google/gemini-cli@latest @moonshot-ai/kimi-code@latest \
   && apt-get update \
   && apt-get install -y --no-install-recommends openssh-client jq \
+  && apt-get install -y --no-install-recommends ffmpeg libgomp1 python3-pil postgresql-client \
+  && apt-get install -y --no-install-recommends \
+     libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 \
+     libcups2t64 libdbus-1-3 libdrm2 libgbm1 libglib2.0-0t64 libnspr4 libnss3 \
+     libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 \
+     libxkbcommon0 libxrandr2 libfontconfig1 libfreetype6 \
+     fonts-liberation fonts-freefont-ttf fonts-noto-color-emoji fonts-unifont \
   && rm -rf /var/lib/apt/lists/* \
   && mkdir -p /paperclip \
   && chown node:node /paperclip
+
+# Lokale Transkription (Sprachnachrichten, Call-Mitschnitte): der Wrapper kommt
+# aus der Paperclip Home Base (ops/container/transcribe), whisper-cli und die
+# Modelle liegen im Volume unter /paperclip/tools. Aufgesetzt wird beides von
+# ops/container/install-transcribe.sh (ops/README.md, Playbook M). ffmpeg und
+# libgomp1 oben gehoeren dazu.
+COPY local-tools/transcribe /usr/local/bin/transcribe
+RUN chmod 755 /usr/local/bin/transcribe
 
 COPY scripts/docker-entrypoint.sh /usr/local/bin/
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
