@@ -102,4 +102,28 @@ describe("shouldAutoCheckoutIssueForWake", () => {
       agentId: "agent-1",
     })).toBe(false);
   });
+  // Lokaler Patch: Reparatur- und Zustell-Läufe holen das Ticket aus der Prüfung.
+  it.each([
+    { wakeReason: "issue_review_path_lost", reviewPathRecoveryAttempt: 1 },
+    { wakeReason: "issue_commented", source: "tool_action_review", interactionId: "i-1", interactionStatus: "accepted" },
+  ])("checks out a review issue for a run that works on it: %j", contextSnapshot => {
+    expect(shouldAutoCheckoutIssueForWake({
+      contextSnapshot, issueStatus: "in_review",
+      issueAssigneeAgentId: "agent-1", isDependencyReady: true, agentId: "agent-1",
+    })).toBe(true);
+  });
+
+  it("does not reopen a done issue through a review-path recovery wake", () => {
+    expect(shouldAutoCheckoutIssueForWake({
+      contextSnapshot: { wakeReason: "issue_review_path_lost" }, issueStatus: "done",
+      issueAssigneeAgentId: "agent-1", isDependencyReady: true, agentId: "agent-1",
+    })).toBe(false);
+  });
+
+  it("does not take over a review issue of another agent through a tool-action delivery", () => {
+    expect(shouldAutoCheckoutIssueForWake({
+      contextSnapshot: { wakeReason: "issue_commented", source: "tool_action_review" }, issueStatus: "in_review",
+      issueAssigneeAgentId: "another-agent", isDependencyReady: true, agentId: "agent-1",
+    })).toBe(false);
+  });
 });

@@ -16,6 +16,7 @@ import { registerDeferredReceiptWork } from "./heartbeat/deferred-receipt-work.j
 import { registerProviderLimitResumeWork, type PrepareChatRetry } from "./native-runtime/provider-limit-resume.js";
 import { reconcileTaskChatRetryReceipts } from "./task-retry.js";
 import { registerIssueRecoveryWork } from "./recovery/work.js";
+import { isIssueReviewPathRecoveryRun } from "./recovery/review-path-recovery.js";
 import { registerRunDispatchWork } from "./heartbeat/dispatch-work.js";
 import { listUndispatchedQueuedRuns } from "./queued-run-dispatch-liveness.js";
 import { NATIVE_RETAINED_OWNER_WAIT } from "./native-runtime/native-controller-recovery.js";
@@ -768,7 +769,7 @@ export function shouldAutoCheckoutIssueForWake(input: {
 
   const issueStatus = readNonEmptyString(input.issueStatus);
   const reviewRework =
-    issueStatus === "in_review" && isReviewReworkWakeContext(input.contextSnapshot);
+    issueStatus === "in_review" && isReviewClaimWakeContext(input.contextSnapshot);
   if (
     issueStatus !== "todo" &&
     issueStatus !== "backlog" &&
@@ -798,6 +799,22 @@ export function isReviewReworkWakeContext(
   contextSnapshot: Record<string, unknown> | null | undefined,
 ) {
   return contextSnapshot?.[REVIEW_REWORK_CONTEXT_KEY] === true;
+}
+
+// Lokaler Patch: Auch diese Läufe arbeiten am Ticket und holen es aus
+// der Prüfung nach in_progress, damit das Board die laufende Arbeit zeigt:
+// - die Reparatur nach verlorenem Review-Pfad (issue_review_path_lost),
+// - die Zustellung eines Tool-Freigabe-Ergebnisses (source tool_action_review),
+//   deren Kontext kein mutation: "interaction" trägt und deshalb nicht als
+//   Fortsetzung nach einer Freigabe gilt.
+export function isReviewClaimWakeContext(
+  contextSnapshot: Record<string, unknown> | null | undefined,
+) {
+  return (
+    isReviewReworkWakeContext(contextSnapshot) ||
+    isIssueReviewPathRecoveryRun(contextSnapshot) ||
+    contextSnapshot?.source === "tool_action_review"
+  );
 }
 
 export function resolvedInteractionCheckoutExpectedStatuses() {
@@ -2507,7 +2524,7 @@ export function heartbeatService(
                   "todo",
                   "backlog",
                   "blocked",
-                  ...(issueContext.status === "in_review" && isReviewReworkWakeContext(context)
+                  ...(issueContext.status === "in_review" && isReviewClaimWakeContext(context)
                     ? ["in_review"]
                     : []),
                 ],
