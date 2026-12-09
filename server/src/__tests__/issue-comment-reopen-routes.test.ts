@@ -887,6 +887,88 @@ describe("issue comment reopen routes", () => {
     );
   });
 
+  it("unterdrückt bei einem offenen Ticket keine normalen Kommentar-Läufe", async () => {
+    const issue = makeIssue("todo");
+    mockIssueService.getById.mockResolvedValue(issue);
+    const res = await request(await installActor(createApp()))
+      .post(`/api/issues/${issue.id}/comments`)
+      .send({ body: "Bitte beachten.", reopen: false, resume: false });
+    expect(res.status).toBe(201);
+    await waitForWakeup(() => expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
+      issue.assigneeAgentId, expect.objectContaining({ reason: "issue_commented" }),
+    ));
+  });
+
+  it("bewahrt einen ausdrücklich gewünschten Statuswechsel im PATCH", async () => {
+    const issue = makeIssue("done");
+    mockIssueService.getById.mockResolvedValue(issue);
+    mockIssueService.update.mockImplementation(async (_id, patch) => makeIssueUpdateReceipt(issue, patch));
+    const res = await request(await installActor(createApp()))
+      .patch(`/api/issues/${issue.id}`)
+      .send({ comment: "Neuer Arbeitsauftrag.", status: "todo", reopen: false, resume: false });
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe("todo");
+    await waitForWakeup(() => expect(mockHeartbeatService.wakeup).toHaveBeenCalled());
+  });
+
+  it.each(["done", "cancelled"] as const)(
+    "belässt den reinen PATCH-Nachtrag an %s ohne Folgeauftrag",
+    async (status) => {
+      const issue = makeIssue(status);
+      mockIssueService.getById.mockResolvedValue(issue);
+      mockIssueService.update.mockImplementation(async (_id, patch) => makeIssueUpdateReceipt(issue, patch));
+      mockIssueService.findMentionedAgents.mockResolvedValue(["33333333-3333-4333-8333-333333333333"]);
+      const res = await request(await installActor(createApp()))
+        .patch(`/api/issues/${issue.id}`)
+        .send({ comment: "Nur ein erläuternder Nachtrag.", reopen: false, resume: false });
+      expect(res.status).toBe(200);
+      expect(res.body.status).toBe(status);
+      expect(mockIssueService.addComment).toHaveBeenCalledTimes(1);
+      expect(mockRunnerGoalService.projection).not.toHaveBeenCalled();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["done", "cancelled"] as const)(
+    "speichert einen ausdrücklichen Nachtrag an %s ohne Wiederaufnahme oder Erwähnungs-Lauf",
+    async (status) => {
+      const issue = { ...makeIssue(status), executionState: { status: "completed", lastDecisionOutcome: "approved" } };
+      mockIssueService.getById.mockResolvedValue(issue);
+      mockIssueService.update.mockImplementation(async (_id, patch) => makeIssueUpdateReceipt(issue, patch));
+      mockIssueService.findMentionedAgents.mockResolvedValue(["33333333-3333-4333-8333-333333333333"]);
+      const res = await request(await installActor(createApp()))
+        .post(`/api/issues/${issue.id}/comments`)
+        .send({ body: "Abschluss erläutert, @QA dient nur als Quellenangabe.", reopen: false, resume: false });
+      expect(res.status).toBe(201);
+      expect(mockIssueService.addComment).toHaveBeenCalledTimes(1);
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+      expect(mockRunnerGoalService.projection).not.toHaveBeenCalled();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+      expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
+      expect(issue.status).toBe(status);
+      expect(issue.executionState.lastDecisionOutcome).toBe("approved");
+    },
+  );
+
+  it.each([
+    { reopen: true, resume: false },
+    { reopen: false, resume: true },
+    { reopen: false },
+    { resume: false },
+  ])("erhält die Wiederaufnahme für $reopen / $resume", async (intent) => {
+    const issue = makeIssue("done");
+    mockIssueService.getById.mockResolvedValue(issue);
+    mockIssueService.update.mockImplementation(async (_id, patch) => makeIssueUpdateReceipt(issue, patch));
+    const res = await request(await installActor(createApp()))
+      .post(`/api/issues/${issue.id}/comments`)
+      .send({ body: "Bitte weiterarbeiten.", ...intent });
+    expect(res.status).toBe(201);
+    expect(mockIssueService.update).toHaveBeenCalledWith(issue.id, { status: "todo" });
+    await waitForWakeup(() => expect(mockHeartbeatService.wakeup).toHaveBeenCalled());
+  });
+
   it("implicitly reopens closed issues via POST comments when an agent is assigned", async () => {
     const issue = makeIssue("done");
     mockIssueService.getById.mockResolvedValue(issue);

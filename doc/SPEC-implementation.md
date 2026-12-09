@@ -1496,6 +1496,26 @@ Only the `ids` query parameter is accepted. Malformed, repeated, nested, empty
 and oversized ID parameters return `400`, including mixed scalar/nested syntax.
 Responses are private and not stored by HTTP caches. Reads do not trigger
 full-detail enrichment, workspace inspection or execution recovery.
+### Informative Nachträge an abgeschlossenen Aufgaben
+
+Bei `POST /issues/:issueId/comments` bedeutet die Kombination `reopen: false`
+und `resume: false` an einer Aufgabe mit Status `done` oder `cancelled` einen
+rein informativen Nachtrag, solange `interrupt` nicht `true` ist. Der Kommentar
+wird unter denselben Zugriffs-, Herkunfts- und Audit-Regeln gespeichert. Er
+öffnet weder Aufgabe noch archivierten Workspace und startet weder den
+zuständigen Agenten noch erwähnte Agents oder eine aktive Sitzungssteuerung.
+Status, Zuständigkeit und vorhandene Review-Entscheidung bleiben erhalten.
+
+Dasselbe gilt für einen reinen `PATCH /issues/:issueId` mit `comment` und
+beiden expliziten `false`-Werten, wenn keine weiteren Aufgabenfelder oder
+Review-Anforderungen geändert werden. Ein ausdrücklicher Statuswechsel oder
+Zuständigkeitswechsel behält seine normalen Ausführungsregeln.
+
+Fehlende Felder behalten das bisherige Kommentarverhalten. `reopen: true`,
+`resume: true` und `interrupt: true` bleiben ausdrückliche Arbeitsaufträge unter
+den bestehenden Autorisierungs- und Ausführungsschranken. Bei offenen Aufgaben
+ändert diese Kombination keine Kommentar- oder Weckregeln. Persistente
+Agent-Chats behalten ihren eigenen Nachrichtenvertrag.
 
 ### 10.4.1 Atomic Checkout Contract
 

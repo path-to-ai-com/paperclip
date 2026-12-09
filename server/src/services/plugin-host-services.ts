@@ -44,6 +44,7 @@ import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { goalService } from "./goals.js";
 import { documentService } from "./documents.js";
 import { heartbeatService } from "./heartbeat.js";
+import { deliverPluginIssueWakeup } from "./plugin-issue-wakeup.js";
 import { budgetService } from "./budgets.js";
 import { issueApprovalService } from "./issue-approvals.js";
 import { approvalService } from "./approvals.js";
@@ -2438,9 +2439,15 @@ export function buildHostServices(
           throw new Error(budgetBlock.reason);
         }
         const contextSource = params.contextSource ?? "plugin.issue.requestWakeup";
-        const run = await heartbeat.wakeup(issue.assigneeAgentId, {
+        const run = await deliverPluginIssueWakeup(db, {
+          pluginId, companyId, issueId: issue.id, agentId: issue.assigneeAgentId,
+          expectedAssigneeAgentId: params.expectedAssigneeAgentId, idempotencyKey: params.idempotencyKey,
+        }, () => heartbeat.wakeup(issue.assigneeAgentId!, {
           source: "assignment",
           triggerDetail: "system",
+          // Versionsentscheidungen benötigen nach einem aktiven Lauf eine eigene
+          // native Fortsetzung; nie nur dessen bereits gelesenen Kontext ändern.
+          allowRunCoalescing: params.expectedAssigneeAgentId && params.idempotencyKey ? false : undefined,
           reason: params.reason ?? "plugin_issue_wakeup_requested",
           payload: {
             issueId: issue.id,
@@ -2460,7 +2467,7 @@ export function buildHostServices(
             pluginId,
             pluginKey,
           },
-        });
+        }));
         await logPluginActivity({
           companyId,
           action: "issue.assignment_wakeup_requested",
@@ -3025,6 +3032,7 @@ export function buildHostServices(
           title: params.title ?? null,
           format: params.format ?? "markdown",
           changeSummary: params.changeSummary ?? null,
+          baseRevisionId: params.baseRevisionId,
         });
         await logPluginActivity({
           companyId,

@@ -78,7 +78,9 @@ function normalizeEngine(value: unknown): CodexEngineSelection {
   const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
   if (raw === "acp") return { engine: "acp", explicit: true };
   if (raw === "cli") return { engine: "cli", explicit: true };
-  return { engine: "acp", explicit: false };
+  // Lokal gepatcht (Path to AI, 27.09.2026): ohne Angabe die CLI. Im ACP-Weg erzwingt codex-acp
+  // workspace-write, und dessen bwrap-Sandbox startet im Container nicht.
+  return { engine: "cli", explicit: false };
 }
 
 export function resolveCodexExecutionEngine(config: Record<string, unknown>): CodexEngineSelection {

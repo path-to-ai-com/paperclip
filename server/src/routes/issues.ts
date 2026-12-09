@@ -14661,6 +14661,16 @@ export function issueRoutes(
         normalizedAssigneeAgentId === undefined
           ? existing.assigneeAgentId
           : normalizedAssigneeAgentId;
+      const informationalCommentOnly =
+        isClosed &&
+        !!commentBody &&
+        reopenRequested === false &&
+        resumeRequested === false &&
+        interruptRequested !== true &&
+        Object.keys(updateFields).length === 0 &&
+        reviewRequest === undefined &&
+        requestedReviewInteractionId === undefined &&
+        hiddenAtRaw === undefined;
       const explicitMoveToTodoRequested =
         reopenRequested || resumeRequested === true;
       const recoveryRelevantSourceMutationRequested =
@@ -14726,6 +14736,7 @@ export function issueRoutes(
           actorId: actor.actorId,
         });
       const effectiveMoveToTodoRequested =
+        !informationalCommentOnly &&
         !assigneeSelfCommentOnTerminal &&
         !(isBlocked && !!commentBody && (await getExecutionBlocker(db, existing.companyId, existing.id))?.workspaceRepairRequired) &&
         (explicitMoveToTodoRequested ||
@@ -15432,7 +15443,11 @@ export function issueRoutes(
       // issue stays terminal and the reaper then skips the leaked workspace.
       let reopenedWorkspace: Pick<ExecutionWorkspace, "id"> | null = null;
       let reopenedGeneration: number | null = null;
-      if (closedExecutionWorkspace && (commentBody || isAgentWorkUpdate)) {
+      if (
+        !informationalCommentOnly &&
+        closedExecutionWorkspace &&
+        (commentBody || isAgentWorkUpdate)
+      ) {
         const reopenOutcome =
           await reopenClosedIssueExecutionWorkspaceOrRespond(
             req,
@@ -16139,6 +16154,7 @@ export function issueRoutes(
         await issueReferencesSvc.syncComment(comment.id);
         await externalObjectsSvc.syncCommentSafely(comment.id);
         if (
+          !informationalCommentOnly &&
           issue.assigneeAgentId &&
           !issue.externalConversationState &&
           !(
@@ -16329,6 +16345,7 @@ export function issueRoutes(
 
       // Merge all wakeups from this update into one enqueue per agent to avoid duplicate runs.
       void (async () => {
+        if (informationalCommentOnly) return;
         type WakeupRequest = NonNullable<
           Parameters<typeof heartbeat.wakeup>[1]
         >;
@@ -19364,6 +19381,12 @@ export function issueRoutes(
       const resumeRequested = req.body.resume === true;
       const interruptRequested = req.body.interrupt === true;
       const isClosed = isClosedIssueStatus(issue.status);
+      // Fehlende Felder behalten das bisherige Folgeauftragsverhalten.
+      const informationalCommentOnly =
+        isClosed &&
+        req.body.reopen === false &&
+        req.body.resume === false &&
+        !interruptRequested;
       const isBlocked = issue.status === "blocked";
       const crossIssueCommentOnlyGrant =
         isClosed &&
@@ -19433,6 +19456,7 @@ export function issueRoutes(
           actorId: actor.actorId,
         });
       const effectiveMoveToTodoRequested =
+        !informationalCommentOnly &&
         !assigneeSelfCommentOnTerminal &&
         !(isBlocked && (await getExecutionBlocker(db, issue.companyId, issue.id))?.workspaceRepairRequired) &&
         (explicitMoveToTodoRequested ||
@@ -19476,7 +19500,7 @@ export function issueRoutes(
       // reaper then skips the leaked workspace.
       let reopenedWorkspace: Pick<ExecutionWorkspace, "id"> | null = null;
       let reopenedGeneration: number | null = null;
-      if (closedExecutionWorkspace) {
+      if (closedExecutionWorkspace && !informationalCommentOnly) {
         const reopenOutcome =
           await reopenClosedIssueExecutionWorkspaceOrRespond(
             req,
@@ -19904,6 +19928,7 @@ export function issueRoutes(
       else await issueReferencesSvc.syncComment(comment.id);
       await externalObjectsSvc.syncCommentSafely(comment.id);
       if (
+        !informationalCommentOnly &&
         currentIssue.assigneeAgentId &&
         // Slack-linked messages need the normal attributed wake boundary so
         // the accepted requester and return-thread receipt travel with the run.
@@ -20021,6 +20046,7 @@ export function issueRoutes(
 
       // Merge all wakeups from this comment into one enqueue per agent to avoid duplicate runs.
       void (async () => {
+        if (informationalCommentOnly) return;
         type WakeupRequest = NonNullable<
           Parameters<typeof heartbeat.wakeup>[1]
         >;

@@ -257,6 +257,35 @@ describe("closed isolated workspace issue routes", () => {
     });
   });
 
+  it("öffnet für einen reinen PATCH-Nachtrag keinen archivierten Workspace", async () => {
+    const issue = { ...makeIssue(), status: "done" };
+    mockIssueService.getById.mockResolvedValue(issue);
+    mockIssueService.update.mockResolvedValue(issue);
+    mockIssueService.addComment.mockResolvedValue({ id: "comment-note", body: "Nur ein Nachtrag." });
+    const res = await request(createApp())
+      .patch(`/api/issues/${issueId}`)
+      .send({ comment: "Nur ein Nachtrag.", reopen: false, resume: false });
+    expect(res.status).toBe(200);
+    expect(mockIssueService.addComment).toHaveBeenCalledTimes(1);
+    expect(mockExecutionWorkspaceService.reopenClosedIsolatedExecutionWorkspaceForIssue).not.toHaveBeenCalled();
+    await assertNoBackgroundClearWithinRetryWindow();
+    expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+  });
+
+  it("lässt den archivierten Workspace bei einem ausdrücklichen Nachtrag geschlossen", async () => {
+    mockIssueService.getById.mockResolvedValue({ ...makeIssue(), status: "done" });
+    mockIssueService.addComment.mockResolvedValue({ id: "comment-note", body: "Nur ein Nachtrag." });
+    const res = await request(createApp())
+      .post(`/api/issues/${issueId}/comments`)
+      .send({ body: "Nur ein Nachtrag.", reopen: false, resume: false });
+    expect(res.status).toBe(201);
+    expect(mockIssueService.addComment).toHaveBeenCalledTimes(1);
+    expect(mockExecutionWorkspaceService.reopenClosedIsolatedExecutionWorkspaceForIssue).not.toHaveBeenCalled();
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+    await assertNoBackgroundClearWithinRetryWindow();
+    expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+  });
+
   it("reopens the closed isolated workspace and accepts a new comment", async () => {
     mockIssueService.addComment.mockResolvedValue({
       id: "comment-1",
