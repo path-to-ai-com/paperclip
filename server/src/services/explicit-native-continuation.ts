@@ -5,6 +5,7 @@ import { canSelectFreshWorkspace, retainedIssueWorkspaceForRetry, type Continuat
 import { verifiedWorkspaceSnapshotReceipt } from "./workspace-recovery-snapshot.js";
 import { readTaskRetryIntent } from "./task-retry.js";
 import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
+import { isSuppressedRepairNeverDispatched } from "./suppressed-repair-evidence.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
@@ -346,10 +347,15 @@ export async function admitExplicitNativeContinuation(input: {
     // when the stopped native run settled later.
     const stoppedAt = userStopBoundaryAt(run)!;
     const failedPreparation = await isFailedNativePreparation(db, run, coordinator);
-    const unusedAdmission = run.status === "cancelled" && !run.startedAt &&
+    // Lokaler Patch (paperclipai/paperclip#16816): Der unterdrückte Reparaturlauf
+    // startete nie einen Prozess. Ein Stopp-Beleg kann nie entstehen, und der
+    // Abbruch kam vom Dispatch-Gate, nicht von einem Menschen.
+    const suppressedRepair = run.errorCode === "legacy_disposition_repair_suppressed" &&
+      await isSuppressedRepairNeverDispatched(db, run);
+    const unusedAdmission = (run.status === "cancelled" && !run.startedAt &&
       run.errorCode === "execution_reconciliation_required" &&
       !run.processPid && !run.processGroupId && !run.nativeSessionId &&
-      (!taskRetry || await isPreDispatchExecutionWaitVerified(db, run));
+      (!taskRetry || await isPreDispatchExecutionWaitVerified(db, run))) || suppressedRepair;
     const sourceRunId = run.id;
     const strategyRequestId = input.taskRetryRequestId ?? input.queuedCommentRequestId ?? savedChatRequestId;
     const strategyEvidence = strategyRequestId && !Object.hasOwn(action.evidence, "systemRecovery")
@@ -450,7 +456,7 @@ export async function admitExplicitNativeContinuation(input: {
     if (queuedRequest && !queuedInterrupt && run.status === "cancelled" && !unusedAdmission &&
         !canContinueCancelledRun(run) && !(run.runtimeMode === "native" && authorizedAt > stoppedAt) &&
         !(cancelledStartup && authorizedAt > run.finishedAt!)) return null;
-    if (retry && run.status === "cancelled" && !canContinueCancelledRun(run) && !cancelledStartup)
+    if (retry && run.status === "cancelled" && !canContinueCancelledRun(run) && !cancelledStartup && !suppressedRepair)
       return blocked("cancelled_by_operator", "Inspect the stopped run and send a new message to continue.");
     if (cancelledStartup) cancelledStartupIds.add(run.id);
     if (run.runtimeMode !== "native" && !unusedAdmission && !legacyUserTurn && !cancelledStartup) return null;

@@ -197,6 +197,7 @@ import { isBoardOwnedBudgetBlock } from "../budget-block-ownership.js";
 import type { instanceSettingsService } from "../instance-settings.js";
 import type { createRunDispatch } from "../../modules/run-dispatch/index.js";
 import { hasRetainedExternalChatRetry, type PostCommitEffect as WakeQueuePostCommitEffect, type createWakeQueue } from "../../modules/wake-queue/index.js";
+import { isSuppressedRepairNeverDispatched } from "../suppressed-repair-evidence.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
@@ -1945,8 +1946,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const releaseSource = `${latest.companyId}:${String(wake.payload?.issueId)}:${latest.id}:${latest.sourceVersion}`;
       if (latest.runtimeMode === "native" && releasedNativeSources.has(releaseSource)) continue;
       if (latest.runtimeMode === "legacy") {
-        const cancelledAdmission = latest.status === "cancelled" && !latest.startedAt &&
-          latest.errorCode === "execution_reconciliation_required";
+        const cancelledAdmission = (latest.status === "cancelled" && !latest.startedAt &&
+          latest.errorCode === "execution_reconciliation_required") ||
+          // Lokaler Patch (paperclipai/paperclip#16816): gespeicherte Kommentare
+          // nach einem unterdrückten Reparaturlauf wieder zustellen.
+          (latest.errorCode === "legacy_disposition_repair_suppressed" && await isSuppressedRepairNeverDispatched(db, latest));
         if ((latest.status !== "cancelled" || cancelledAdmission) && await getExecutionBlocker(db, wake.companyId, String(wake.payload?.issueId))) {
           await resumeSavedLegacyComments(wake.companyId, wake.id).catch(err => {
             scope.onError?.(err);

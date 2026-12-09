@@ -26,6 +26,8 @@ import {
 import { startEmbeddedPostgresTestDatabase, getEmbeddedPostgresTestSupport } from "../__tests__/helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "../__tests__/helpers/external-test-database.js";
 import { admitExplicitNativeContinuation } from "./explicit-native-continuation.js";
+import { isSuppressedRepairNeverDispatched } from "./suppressed-repair-evidence.js";
+import { legacyExecutionNeedsReconciliationWithEvidence } from "./legacy-execution-recovery.js";
 import { adapterExecutionControls, createAdapterExecutionControl } from "./adapter-execution-control.js";
 import { CONVERSATION_CONTINUATION_POLICY } from "./conversation-continuation.js";
 import { buildExecutionContinuation } from "./execution-continuation.js";
@@ -1902,6 +1904,78 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
     const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.sourceRunId));
     expect(source.resultJson).toBeNull();
+  });
+
+  // Lokaler Patch (paperclipai/paperclip#16816): GRO-210/GRO-211. Ein Reparaturlauf,
+  // den das Dispatch-Gate vor jedem Provider-Kontakt abbricht, darf Kommentar und
+  // Retry nicht auf einen Stopp-Beleg warten lassen, den es nie geben kann.
+  it.each([
+    { shape: "clean", admitted: true },
+    { shape: "adapter_invoke", admitted: false },
+    { shape: "process_identity", admitted: false },
+    { shape: "unreleased_lease", admitted: false },
+    { shape: "other_error", admitted: false },
+  ])("continues after a suppressed disposition repair only without execution evidence: $shape", async ({ shape, admitted }) => {
+    const f = await seed();
+    await db.update(agents).set({ adapterType: "codex_local" }).where(eq(agents.id, f.agentId));
+    await db.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.sourceRunId));
+    await db.update(heartbeatRuns).set({ runtimeMode: "legacy", status: "cancelled", processPid: null,
+      errorCode: shape === "other_error" ? "adapter_failed" : "legacy_disposition_repair_suppressed",
+      error: "Disposition repair suppressed: recorded_disposition",
+      startedAt: new Date("2026-09-11T09:59:57Z"), runtimeModeResolvedAt: new Date("2026-09-11T09:59:57Z"),
+      executionStage: "settled", nativeIssueId: null, issueId: f.issueId, scopeKind: "issue",
+      controllerBootId: randomUUID(),
+      runnerProfileJson: { adapterDispatch: { adapterType: "codex_local" } },
+      contextSnapshot: { issueId: f.issueId, retryReason: "issue_disposition_repair",
+        legacyDispositionEpisode: { id: randomUUID(), attempt: 1, maxAttempts: 2 } },
+      resultJson: { cancellation: { reason: "Execution stopped without a recorded cancellation request",
+        source: "unknown", expected: false, initiator: { type: "system" } } },
+    }).where(eq(heartbeatRuns.id, f.sourceRunId));
+    await db.update(issueRecoveryActions).set({ cause: "legacy_execution_requires_reconciliation" })
+      .where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    await db.insert(heartbeatRunEvents).values([
+      { companyId: f.companyId, runId: f.sourceRunId, agentId: f.agentId, seq: 1, stream: "system",
+        eventType: "legacy.case_handoff_cleanup_intent", payload: { schema: "paperclip.legacy-case-handoff-cleanup-intent.v1" } },
+      { companyId: f.companyId, runId: f.sourceRunId, agentId: f.agentId, seq: 2, stream: "system",
+        eventType: "lifecycle", message: "run started" },
+      ...(shape === "adapter_invoke" ? [{ companyId: f.companyId, runId: f.sourceRunId, agentId: f.agentId, seq: 3,
+        stream: "system", eventType: "adapter.invoke", payload: { adapterType: "codex_local" } }] : []),
+    ]);
+    if (shape === "process_identity") await db.update(heartbeatRuns).set({ processPid: process.pid })
+      .where(eq(heartbeatRuns.id, f.sourceRunId));
+    const [environment] = await db.select().from(environments).where(eq(environments.driver, "local")).limit(1)
+      .then(async rows => rows.length ? rows : db.insert(environments).values({ name: "Local", driver: "local" }).returning());
+    await db.insert(environmentLeases).values({ companyId: f.companyId, heartbeatRunId: f.sourceRunId,
+      environmentId: environment.id, provider: "local", leasePolicy: "ephemeral",
+      status: shape === "unreleased_lease" ? "active" : "released",
+      releasedAt: shape === "unreleased_lease" ? null : new Date("2026-09-11T10:00:00Z") });
+    const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.sourceRunId));
+    expect(await isSuppressedRepairNeverDispatched(db, source)).toBe(admitted);
+    expect(await legacyExecutionNeedsReconciliationWithEvidence(db, source)).toBe(!admitted);
+    const retryBlocked: string[] = [];
+    const retry = await admitExplicitNativeContinuation({ ...f, db, dryRun: true, reason: "retry_failed_run",
+      commentId: null, failedRunId: f.sourceRunId, onBlocked: reason => retryBlocked.push(reason) });
+    const comment = await admit(f, true);
+    const taskRetryRequestId = randomUUID();
+    await db.insert(agentWakeupRequests).values({ id: taskRetryRequestId, companyId: f.companyId, agentId: f.agentId,
+      source: "on_demand", triggerDetail: "manual", status: "deferred_issue_execution", reason: "task_retry",
+      requestedByActorType: "user", requestedByActorId: f.actorId,
+      payload: { issueId: f.issueId, taskRetry: { schema: "paperclip.task-retry.v1", generationId: taskRetryRequestId,
+        sourceRunId: f.sourceRunId, actorId: f.actorId, actorSource: "session", strategy: "evaluate" } } });
+    const taskRetryBlocked: string[] = [];
+    const taskRetry = await admitExplicitNativeContinuation({ ...f, db, dryRun: true, reason: "task_retry",
+      commentId: null, taskRetryRequestId, onBlocked: reason => taskRetryBlocked.push(reason) });
+    if (admitted) {
+      expect(retryBlocked).toEqual([]);
+      expect(retry).toMatchObject({ previousRunId: f.sourceRunId });
+      expect(comment).toMatchObject({ previousRunId: f.sourceRunId, commentId: f.commentId });
+      expect(taskRetryBlocked).toEqual([]);
+      expect(taskRetry).toMatchObject({ previousRunId: f.sourceRunId, taskRetryRequestId });
+    } else {
+      expect(retry).toBeNull();
+      expect(comment).toBeNull();
+      expect(taskRetry).toBeNull();
+    }
   });
 
   it.each(["claim", "invocation"])("does not convert a known process run after switching the agent to Claude: %s", async evidence => {
