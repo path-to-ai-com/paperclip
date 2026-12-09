@@ -2330,6 +2330,28 @@ function shouldImplicitlyMoveCommentedIssueToTodo(input: {
   return true;
 }
 
+// Lokaler Patch: Kommentiert ein Mensch ein Ticket in Prüfung, ist der folgende
+// Lauf Nacharbeit. Der Wake trägt die Markierung, der Heartbeat setzt das Ticket
+// beim Start des Laufs auf in_progress (REVIEW_REWORK_CONTEXT_KEY in heartbeat.ts).
+const REVIEW_REWORK_CONTEXT_KEY = "reviewReworkRequested";
+
+export function isHumanReviewReworkComment(input: {
+  actorType: "agent" | "user";
+  selfComment: boolean;
+  statusAtComment: string | null | undefined;
+  statusAfterComment: string | null | undefined;
+  assigneeAgentId: string | null | undefined;
+}) {
+  if (input.actorType !== "user") return false;
+  if (input.selfComment) return false;
+  if (input.statusAtComment !== "in_review") return false;
+  if (input.statusAfterComment !== "in_review") return false;
+  return (
+    typeof input.assigneeAgentId === "string" &&
+    input.assigneeAgentId.length > 0
+  );
+}
+
 function shouldHumanCommentResumeInProgressScheduledRetry(input: {
   hasComment: boolean;
   issueStatus: string | null | undefined;
@@ -17782,6 +17804,15 @@ export function issueRoutes(
               currentStatus: issue.status,
             });
 
+          const reviewRework =
+            !reopened &&
+            isHumanReviewReworkComment({
+              actorType: actor.actorType,
+              selfComment,
+              statusAtComment: existing.status,
+              statusAfterComment: issue.status,
+              assigneeAgentId: assigneeId,
+            });
           if (
             assigneeId &&
             !assigneeChanged &&
@@ -17836,6 +17867,7 @@ export function issueRoutes(
                       reviewPathInstruction: REVIEW_PATH_RECOVERY_INSTRUCTION,
                     }
                   : {}),
+                ...(reviewRework ? { [REVIEW_REWORK_CONTEXT_KEY]: true } : {}),
               },
             });
           }
@@ -21301,6 +21333,15 @@ export function issueRoutes(
           reopened,
           currentStatus: wakeIssueSnapshot.status,
         });
+        const reviewRework =
+          !reopened &&
+          isHumanReviewReworkComment({
+            actorType: actor.actorType,
+            selfComment,
+            statusAtComment: issue.status,
+            statusAfterComment: wakeIssueSnapshot.status,
+            assigneeAgentId: assigneeId,
+          });
         if (
           assigneeId &&
           !goalCommentSteered &&
@@ -21376,6 +21417,7 @@ export function issueRoutes(
                 ...swarmWakeContext,
                 source: "issue.comment",
                 wakeReason: "issue_commented",
+                ...(reviewRework ? { [REVIEW_REWORK_CONTEXT_KEY]: true } : {}),
                 ...(resumeRequested === true
                   ? { resumeIntent: true, followUpRequested: true }
                   : {}),
