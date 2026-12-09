@@ -978,16 +978,119 @@ function humanizeArgumentValue(value: unknown): string | null {
   return null;
 }
 
+// Lokaler Patch Path to AI (09.12.2026): Freigabe-Karten für Nachrichten (Mail über
+// GMAIL_REPLY_TO_THREAD, Slack "Send message") zeigen den Text vollständig und mit Absätzen,
+// dazu Empfänger, Cc und Betreff. Upstream kürzt jedes Feld auf 140 Zeichen, reiht alles in
+// eine Zeile und lässt Listen wie `cc` weg; die Karte war so nicht prüfbar (PAT-1058).
+const MESSAGE_ARGUMENT_KEYS = [
+  "message_body",
+  "messageBody",
+  "message",
+  "markdown_text",
+  "text",
+  "body",
+  "content",
+];
+const MESSAGE_HEADER_FIELDS: Array<{ keys: string[]; label: string }> = [
+  { keys: ["recipient_email", "recipientEmail", "to", "recipient", "recipients"], label: "To" },
+  { keys: ["cc"], label: "Cc" },
+  { keys: ["bcc"], label: "Bcc" },
+  { keys: ["subject"], label: "Subject" },
+];
+const MESSAGE_INLINE_MAX_LENGTH = 140;
+
+/** `GMAIL_REPLY_TO_THREAD` → `Gmail · Reply to thread`; anything else stays as it is. */
+function humanizeUpstreamActionName(name: string): string {
+  if (!/^[A-Z][A-Z0-9]*(_[A-Z0-9]+)+$/.test(name)) return name;
+  const [app, ...rest] = name.toLowerCase().split("_");
+  const action = rest.join(" ");
+  return `${app.charAt(0).toUpperCase()}${app.slice(1)} · ${action.charAt(0).toUpperCase()}${action.slice(1)}`;
+}
+
+/** Plain text from an agent must not turn into markup on the card (`<@U123>`, `*`, `#`). */
+function escapePlainTextForMarkdown(text: string): string {
+  return text.replace(/([\\`*_[\]<>#|~])/g, "\\$1");
+}
+
+/** Show a plain-text message verbatim as a quote: line breaks kept, paragraphs kept. */
+function quotePlainTextMessage(text: string): string {
+  const lines = text.replace(/\r\n?/g, "\n").replace(/\s+$/, "").split("\n");
+  return lines
+    .map((line, index) => {
+      if (!line.trim()) return ">";
+      const next = lines[index + 1];
+      const hardBreak = next !== undefined && next.trim() ? "  " : "";
+      return `> ${escapePlainTextForMarkdown(line)}${hardBreak}`;
+    })
+    .join("\n");
+}
+
+function readHeaderValue(value: unknown): string | null {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    return trimmed === REDACTED_ARGUMENT_SENTINEL ? "hidden for privacy" : trimmed;
+  }
+  if (Array.isArray(value)) {
+    const items = value
+      .filter((item): item is string => typeof item === "string" && item.trim() !== "")
+      .map((item) => item.trim());
+    return items.length > 0 ? items.join(", ") : null;
+  }
+  return null;
+}
+
+/**
+ * Preview for actions that send a written message. Only kicks in when the message is long
+ * or has line breaks; short single-line values keep the upstream one-line preview.
+ */
+function buildMessageActionPreview(
+  trustLine: string,
+  args: Record<string, unknown>,
+): string | null {
+  const messageKey = MESSAGE_ARGUMENT_KEYS.find((key) => {
+    const value = args[key];
+    return (
+      typeof value === "string" &&
+      value.trim() !== "" &&
+      value.trim() !== REDACTED_ARGUMENT_SENTINEL &&
+      (value.length > MESSAGE_INLINE_MAX_LENGTH || value.includes("\n"))
+    );
+  });
+  if (!messageKey) return null;
+
+  const headerLines: string[] = [];
+  for (const field of MESSAGE_HEADER_FIELDS) {
+    const key = field.keys.find((candidate) => readHeaderValue(args[candidate]) !== null);
+    if (!key) continue;
+    headerLines.push(
+      `**${field.label}:** ${escapePlainTextForMarkdown(readHeaderValue(args[key])!)}`,
+    );
+  }
+  const repliesInThread = Object.keys(args).some(
+    (key) => /thread/i.test(key) && readHeaderValue(args[key]) !== null,
+  );
+  if (repliesInThread && !/thread/i.test(trustLine)) {
+    headerLines.push("**Thread:** reply in the existing thread");
+  }
+
+  const blocks = [`**${trustLine}**`];
+  if (headerLines.length > 0) blocks.push(headerLines.join("  \n"));
+  blocks.push(quotePlainTextMessage(args[messageKey] as string));
+  return blocks.join("\n\n");
+}
+
 /**
  * Build the prosumer-facing "Ask first" preview (M5/M7/M9). Deliberately free of the
  * words tool/risk/transport/arguments and of raw JSON — those only belong on the
  * Advanced surfaces (M8a/M8b) and the board-only formal-approval interaction.
  */
-function buildHumanizedActionPreview(input: {
+export function buildHumanizedActionPreview(input: {
   tool: ToolGatewayDescriptor;
   argumentsSummary: ReturnType<typeof summarizeToolValue>;
 }): string {
-  const actionName = input.tool.displayName?.trim() || input.tool.name;
+  const actionName =
+    input.tool.displayName?.trim() || humanizeUpstreamActionName(input.tool.name);
   const trustLine =
     input.tool.risk === "destructive"
       ? `${actionName}. This can permanently change or remove data.`
@@ -997,10 +1100,20 @@ function buildHumanizedActionPreview(input: {
   try {
     parsed = JSON.parse(input.argumentsSummary.summary);
   } catch {
-    return trustLine;
+    // Lokaler Patch Path to AI: abgeschnittene Argumente (über 4.000 Zeichen) nicht still
+    // verschweigen, sondern sagen, warum die Vorschau fehlt.
+    return input.argumentsSummary.sizeBytes > 3_900
+      ? `${trustLine}\n\nThe message is too long for this preview. Check the arguments before you approve.`
+      : trustLine;
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
     return trustLine;
+
+  const messagePreview = buildMessageActionPreview(
+    trustLine,
+    parsed as Record<string, unknown>,
+  );
+  if (messagePreview) return messagePreview;
 
   const fieldLines: string[] = [];
   for (const [key, value] of Object.entries(
