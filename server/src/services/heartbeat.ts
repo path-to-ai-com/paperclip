@@ -728,11 +728,14 @@ export function shouldAutoCheckoutIssueForWake(input: {
   if (executionState?.status === "pending") return false;
 
   const issueStatus = readNonEmptyString(input.issueStatus);
+  const reviewRework =
+    issueStatus === "in_review" && isReviewReworkWakeContext(input.contextSnapshot);
   if (
     issueStatus !== "todo" &&
     issueStatus !== "backlog" &&
     issueStatus !== "blocked" &&
-    issueStatus !== "in_progress"
+    issueStatus !== "in_progress" &&
+    !reviewRework
   ) {
     return false;
   }
@@ -746,6 +749,16 @@ export function shouldAutoCheckoutIssueForWake(input: {
   if (wakeReason.startsWith("execution_")) return false;
 
   return true;
+}
+
+// Lokaler Patch: Ein Mensch hat ein Ticket in Prüfung kommentiert. Der Lauf, der
+// daraufhin startet, ist Nacharbeit und holt das Ticket zurück nach in_progress.
+export const REVIEW_REWORK_CONTEXT_KEY = "reviewReworkRequested";
+
+export function isReviewReworkWakeContext(
+  contextSnapshot: Record<string, unknown> | null | undefined,
+) {
+  return contextSnapshot?.[REVIEW_REWORK_CONTEXT_KEY] === true;
 }
 
 export function resolvedInteractionCheckoutExpectedStatuses() {
@@ -2283,7 +2296,16 @@ export function heartbeatService(
           await issuesSvc.checkout(
             issueId,
             agent.id,
-            typeof context.workspaceReconstructionActionId === "string" ? ["todo"] : ["todo", "backlog", "blocked"],
+            typeof context.workspaceReconstructionActionId === "string"
+              ? ["todo"]
+              : [
+                  "todo",
+                  "backlog",
+                  "blocked",
+                  ...(issueContext.status === "in_review" && isReviewReworkWakeContext(context)
+                    ? ["in_review"]
+                    : []),
+                ],
             run.id,
           );
           context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;

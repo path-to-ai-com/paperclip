@@ -61,4 +61,45 @@ describe("shouldAutoCheckoutIssueForWake", () => {
       agentId: reviewerAgentId,
     })).toBe(false);
   });
+
+  // Lokaler Patch: Nacharbeit nach einem Kommentar im Review.
+  it("checks out a review issue when a human comment asked for rework", () => {
+    expect(shouldAutoCheckoutIssueForWake({
+      contextSnapshot: { wakeReason: "issue_commented", reviewReworkRequested: true },
+      issueStatus: "in_review",
+      issueAssigneeAgentId: "agent-1",
+      isDependencyReady: true,
+      agentId: "agent-1",
+    })).toBe(true);
+  });
+
+  it("leaves a review issue in review for a comment wake without the rework marker", () => {
+    expect(shouldAutoCheckoutIssueForWake({
+      contextSnapshot: { wakeReason: "issue_commented" },
+      issueStatus: "in_review",
+      issueAssigneeAgentId: "agent-1",
+      isDependencyReady: true,
+      agentId: "agent-1",
+    })).toBe(false);
+  });
+
+  it("does not reopen a done issue through the rework marker", () => {
+    expect(shouldAutoCheckoutIssueForWake({
+      contextSnapshot: { wakeReason: "issue_commented", reviewReworkRequested: true },
+      issueStatus: "done",
+      issueAssigneeAgentId: "agent-1",
+      isDependencyReady: true,
+      agentId: "agent-1",
+    })).toBe(false);
+  });
+
+  it("does not take over a review issue assigned to another agent", () => {
+    expect(shouldAutoCheckoutIssueForWake({
+      contextSnapshot: { wakeReason: "issue_commented", reviewReworkRequested: true },
+      issueStatus: "in_review",
+      issueAssigneeAgentId: "another-agent",
+      isDependencyReady: true,
+      agentId: "agent-1",
+    })).toBe(false);
+  });
 });
