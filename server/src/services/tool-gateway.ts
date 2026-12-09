@@ -3324,9 +3324,12 @@ export function createToolGatewayService(
                 : input.tool.risk === "destructive"
                   ? "destructive"
                   : "write",
+            // Lokaler Patch Path to AI: "Always allow" nur für lesende Werkzeuge. Ein Fehlklick
+            // auf schreibenden Werkzeugen (Mail senden) höbe die Freigabe für alle Folgeaufrufe auf.
             ...(!formalApprovalId &&
             input.session.agentId &&
-            input.tool.connectionId
+            input.tool.connectionId &&
+            input.tool.risk === "read"
               ? {
                   rememberActionScope: `This agent may use this action with different arguments on this connection${input.session.projectId ? " within this project" : ""}.`,
                 }
