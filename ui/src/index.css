@@ -946,6 +946,13 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
   pointer-events: none;
 }
 
+/* iOS pins a fixed bottom element to the top edge of the on-screen keyboard,
+   so the nav would sit right over the composer the reader is typing into.
+   Native tab bars step aside while the keyboard is up; so does this one. */
+.paperclip-app-shell[data-keyboard-open="true"] .mobile-bottom-nav {
+  display: none;
+}
+
 .mobile-nav-composer {
   transition: bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo));
 }
