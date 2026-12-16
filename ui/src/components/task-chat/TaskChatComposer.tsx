@@ -1245,7 +1245,7 @@ export function TaskChatComposer({
   }
 
   return (
-    <div className={cn("flex min-w-0 flex-col", creation?.contextBar ? "gap-0" : "gap-2")}>
+    <div className={cn("flex min-h-0 min-w-0 flex-col", creation?.contextBar ? "gap-0" : "gap-2")}>
       <ComposerFileDropTarget
         enabled={canAcceptFiles && !disabled && !submitting && !creation?.readOnly}
         newTask={Boolean(creation)}
@@ -1257,7 +1257,7 @@ export function TaskChatComposer({
       {takeoverVisible && takeover ? (
         <section
           className={cn(
-            "relative rounded-xl border border-border bg-card p-(--sz-18px) shadow-sm",
+            "relative min-h-0 rounded-xl border border-border bg-card p-(--sz-18px) shadow-sm",
             "overflow-y-auto scrollbar-auto-hide",
             mobile ? "max-h-(--tc-mobile-interaction-card-max-h) overscroll-y-contain" : "max-h-(--tc-interaction-card-max-h)",
           )}
@@ -1320,7 +1320,7 @@ export function TaskChatComposer({
       ) : null}
       {creation?.contextBar ? (
         <TaskChatComposerBar
-          className="flex h-11 min-w-0 items-center gap-2 px-2.5"
+          className="flex h-11 min-w-0 shrink-0 items-center gap-2 px-2.5"
           data-testid="task-chat-composer-context"
           role="group"
           aria-label="Task project and worktrees"
@@ -1330,7 +1330,7 @@ export function TaskChatComposer({
       ) : null}
       <div
         data-editor-autocomplete-anchor=""
-        className={taskChatComposerSurfaceClasses(mobile, streamlined)}
+        className={cn(taskChatComposerSurfaceClasses(mobile, streamlined), "shrink-0")}
         onKeyDownCapture={(e) => {
         // Capture mode shortcuts on the wrapper so they work while the rich
         // editor is focused and win over Lexical/browser bindings. Match the

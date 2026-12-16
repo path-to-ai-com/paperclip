@@ -1017,6 +1017,15 @@ html:has(.paperclip-app-shell[data-mobile="true"] [data-task-chat-shell]) #root 
   padding-bottom: 0;
 }
 
+/* Mit offener Tastatur bleibt auf dem iPhone oft nur ein Drittel des Bildschirms.
+   Das Dock darf dann nicht höher werden als der Platz unter der Kopfzeile, sonst
+   schneidet die Tastatur Eingabefeld und Senden-Knopf ab. Stattdessen gibt die
+   Anfrage-Karte im Composer Höhe ab und scrollt in sich. */
+.paperclip-app-shell[data-mobile="true"] .task-chat-composer-dock {
+  flex-shrink: 1;
+  min-height: 0;
+}
+
 @media (prefers-reduced-motion: reduce) {
   :root {
     --motion-mobile-nav-enter: 0ms;
