@@ -3718,7 +3718,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                     ) : null}
                     <RunnerGoalWidget control={runnerGoal} />
                     <div
-                      className="relative isolate flex flex-col"
+                      className="relative isolate flex min-h-0 flex-col"
                       data-testid="task-chat-composer-stack"
                     >
                       {!composerPause ? (
@@ -3765,7 +3765,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           }}
                         />
                       ) : null}
-                      <div className="relative z-10">
+                      <div className="relative z-10 flex min-h-0 flex-col">
                         <TaskChatComposer
                           onAdd={handleThreadAdd}
                           confirmedSubmissionIds={new Set(comments.filter((comment) =>
