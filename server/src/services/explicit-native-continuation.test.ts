@@ -1913,7 +1913,10 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     { shape: "clean", admitted: true },
     { shape: "adapter_invoke", admitted: false },
     { shape: "process_identity", admitted: false },
-    { shape: "unreleased_lease", admitted: false },
+    // Live prüft der Abschluss des Laufs, bevor die lokale Umgebung freigegeben ist (JUS-534).
+    { shape: "unreleased_lease", admitted: true },
+    { shape: "pending_cleanup_lease", admitted: false },
+    { shape: "remote_lease", admitted: false },
     { shape: "other_error", admitted: false },
   ])("continues after a suppressed disposition repair only without execution evidence: $shape", async ({ shape, admitted }) => {
     const f = await seed();
@@ -1946,12 +1949,15 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     const [environment] = await db.select().from(environments).where(eq(environments.driver, "local")).limit(1)
       .then(async rows => rows.length ? rows : db.insert(environments).values({ name: "Local", driver: "local" }).returning());
     await db.insert(environmentLeases).values({ companyId: f.companyId, heartbeatRunId: f.sourceRunId,
-      environmentId: environment.id, provider: "local", leasePolicy: "ephemeral",
-      status: shape === "unreleased_lease" ? "active" : "released",
+      environmentId: environment.id, provider: shape === "remote_lease" ? "e2b" : "local", leasePolicy: "ephemeral",
+      status: shape === "unreleased_lease" ? "active" : shape === "pending_cleanup_lease" ? "pending_cleanup" : "released",
       releasedAt: shape === "unreleased_lease" ? null : new Date("2026-09-11T10:00:00Z") });
     const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.sourceRunId));
     expect(await isSuppressedRepairNeverDispatched(db, source)).toBe(admitted);
     expect(await legacyExecutionNeedsReconciliationWithEvidence(db, source)).toBe(!admitted);
+    // Danach gibt der finally-Block die lokale Umgebung frei; erst dann gelten die Fortsetzungen.
+    if (shape === "unreleased_lease") await db.update(environmentLeases).set({ status: "released", releasedAt: new Date() })
+      .where(eq(environmentLeases.heartbeatRunId, f.sourceRunId));
     const retryBlocked: string[] = [];
     const retry = await admitExplicitNativeContinuation({ ...f, db, dryRun: true, reason: "retry_failed_run",
       commentId: null, failedRunId: f.sourceRunId, onBlocked: reason => retryBlocked.push(reason) });
@@ -1976,6 +1982,8 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       expect(comment).toBeNull();
       expect(taskRetry).toBeNull();
     }
+    // Der globale Cleanup-Sweep späterer Tests darf diese Zuteilung nicht sehen.
+    await db.delete(environmentLeases).where(eq(environmentLeases.heartbeatRunId, f.sourceRunId));
   });
 
   it.each(["claim", "invocation"])("does not convert a known process run after switching the agent to Claude: %s", async evidence => {

@@ -8,10 +8,17 @@ export const SUPPRESSED_REPAIR_ERROR_CODE = "legacy_disposition_repair_suppresse
  * einen Provider erreicht. Der Abbruch schreibt dafür keinen eigenen Beleg,
  * deshalb gilt er nur dann als abgeschlossen, wenn jede gespeicherte Spur das
  * bestätigt: keine Prozess- oder Sitzungskennung, keine native Finalisierung,
- * nur freigegebene lokale Umgebungen und kein Ereignis eines Ausführungsstarts.
- * Jede solche Spur behält die Sperre. Geprüft wird in SQL, damit Aufrufer mit
- * gekürzten Spaltenauswahlen dieselbe Antwort bekommen und Altfälle ohne neuen
- * Beleg erfasst sind. */
+ * nur lokale Umgebungen ohne offene oder gescheiterte Aufräumarbeit und kein
+ * Ereignis eines Ausführungsstarts. Jede andere Spur behält die Sperre.
+ *
+ * Eine lokale Umgebung darf dabei noch nicht freigegeben sein: Das Gate bricht
+ * nach der Zuteilung ab, und der Abschluss des Laufs prüft diesen Beleg, bevor
+ * der finally-Block in heartbeat.ts die Umgebung freigibt. Mit der früheren
+ * Bedingung „freigegeben“ fiel jeder unterdrückte Reparaturlauf live durch,
+ * blockierte das Ticket und ließ zurückgestellte Weckrufe liegen (JUS-534,
+ * 17.12.2026). Eine lokale Zuteilung ohne Prozess ist nur Buchführung.
+ * Geprüft wird in SQL, damit Aufrufer mit gekürzten Spaltenauswahlen dieselbe
+ * Antwort bekommen und Altfälle ohne neuen Beleg erfasst sind. */
 export async function isSuppressedRepairNeverDispatched(
   db: Db,
   run: { id: string; companyId: string },
@@ -31,7 +38,7 @@ export async function isSuppressedRepairNeverDispatched(
       where ${nativeRunFinalizations.companyId} = ${heartbeatRuns.companyId} and ${nativeRunFinalizations.runId} = ${heartbeatRuns.id})`,
     sql`not exists (select 1 from ${environmentLeases}
       where ${environmentLeases.companyId} = ${heartbeatRuns.companyId} and ${environmentLeases.heartbeatRunId} = ${heartbeatRuns.id}
-        and (${environmentLeases.provider} <> 'local' or ${environmentLeases.releasedAt} is null
+        and (${environmentLeases.provider} <> 'local'
           or ${environmentLeases.status} = 'pending_cleanup' or ${environmentLeases.cleanupStatus} = 'failed'))`,
     sql`not exists (select 1 from ${heartbeatRunEvents}
       where ${and(eq(heartbeatRunEvents.companyId, heartbeatRuns.companyId),
