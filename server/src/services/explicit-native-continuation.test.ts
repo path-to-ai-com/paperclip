@@ -1986,6 +1986,26 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     expect(await acceptCard("someone-else")).toBeNull();
     if (admitted) {
       expect(card).toMatchObject({ previousRunId: f.sourceRunId, commentId: null });
+      // Der Lauf prüft beim Start dieselbe Freigabe noch einmal (JUS-497).
+      const [accepted] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId,
+        createdByAgentId: f.agentId, sourceRunId: f.sourceRunId, kind: "request_confirmation", status: "accepted",
+        resolvedByUserId: f.actorId, resolvedAt: new Date("2026-09-11T11:40:00Z"),
+        payload: { version: 1, prompt: "Continue?" }, result: { version: 1, outcome: "accepted" },
+      }).returning();
+      const wakePayload = { issueId: f.issueId, mutation: "interaction", interactionId: accepted.id,
+        interactionKind: "request_confirmation", interactionStatus: "accepted" };
+      const authorization = await db.transaction(tx => admitExplicitNativeContinuation({ ...f, db: tx as unknown as typeof db,
+        commentId: null, wakePayload }));
+      expect(authorization).toMatchObject({ previousRunId: f.sourceRunId, commentId: null });
+      const context = { ...wakePayload, explicitUserContinuation: authorization };
+      await db.insert(heartbeatRuns).values({ id: f.successorRunId, companyId: f.companyId, agentId: f.agentId,
+        runtimeMode: "legacy", issueId: f.issueId, status: "queued", contextSnapshot: context });
+      const envelope = await buildExecutionContinuation({ db, companyId: f.companyId, issueId: f.issueId, agentId: f.agentId,
+        runId: f.successorRunId, context, summary: null, exposeLowTrustRaw: false });
+      expect(envelope.interruptedRunId).toBe(f.sourceRunId);
+      await expect(buildExecutionContinuation({ db, companyId: f.companyId, issueId: f.issueId, agentId: f.agentId,
+        runId: f.successorRunId, context: { ...context, interactionStatus: "rejected" }, summary: null, exposeLowTrustRaw: false }))
+        .rejects.toThrow("continuation_user_authorization_missing");
       expect(retryBlocked).toEqual([]);
       expect(retry).toMatchObject({ previousRunId: f.sourceRunId });
       expect(comment).toMatchObject({ previousRunId: f.sourceRunId, commentId: f.commentId });
