@@ -501,9 +501,15 @@ export async function buildExecutionContinuation(input: {
           : value.interactionId
           ? interactions.some(interaction => interaction.id === value.interactionId && interaction.id === triggerInteraction?.id &&
               ["accepted", "answered", "rejected"].includes(interaction.status) &&
-              interruptQueues.some(queue => queue.id === value.queuedCommentInterruptId && queue.runId === value.runId &&
-                object(queue.payload?.queuedCommentInterrupt).actorId === value.actorId &&
-                queuedInteractionId(queue.payload) === interaction.id && queue.payload?.interactionStatus === interaction.status))
+              (value.queuedCommentInterruptId
+                ? interruptQueues.some(queue => queue.id === value.queuedCommentInterruptId && queue.runId === value.runId &&
+                  object(queue.payload?.queuedCommentInterrupt).actorId === value.actorId &&
+                  queuedInteractionId(queue.payload) === interaction.id && queue.payload?.interactionStatus === interaction.status)
+                // Lokaler Patch (JUS-497, 18.12.2026): Die Karte selbst hat fortgesetzt, ohne
+                // gespeicherte Nachricht. Beleg ist, dass genau dieser Nutzer sie beantwortet
+                // hat und der Lauf mit genau dieser Antwort geweckt wurde.
+                : value.commentId === null && interaction.resolvedByUserId === value.actorId &&
+                  input.context.interactionStatus === interaction.status))
           : rows.some(comment => comment.id === value.commentId &&
               comment.authorType === "user" &&
               (!("commentUpdatedAt" in value || "commentBodyHash" in value || value.automaticRetry) || (
