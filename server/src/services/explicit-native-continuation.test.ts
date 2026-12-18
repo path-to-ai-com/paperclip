@@ -1971,7 +1971,21 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     const taskRetryBlocked: string[] = [];
     const taskRetry = await admitExplicitNativeContinuation({ ...f, db, dryRun: true, reason: "task_retry",
       commentId: null, taskRetryRequestId, onBlocked: reason => taskRetryBlocked.push(reason) });
+    // JUS-498: Eine angenommene Karte trägt keine Kommentar-ID und setzt trotzdem fort.
+    const acceptCard = async (resolvedByUserId: string) => {
+      const [card] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId,
+        createdByAgentId: f.agentId, sourceRunId: f.sourceRunId, kind: "request_confirmation", status: "accepted",
+        resolvedByUserId, resolvedAt: new Date("2026-09-11T11:30:00Z"),
+        payload: { version: 1, prompt: "Continue?" }, result: { version: 1, outcome: "accepted" },
+      }).returning();
+      return admitExplicitNativeContinuation({ ...f, db, dryRun: true, commentId: null,
+        wakePayload: { issueId: f.issueId, mutation: "interaction", interactionId: card.id,
+          interactionKind: "request_confirmation", interactionStatus: "accepted" } });
+    };
+    const card = await acceptCard(f.actorId);
+    expect(await acceptCard("someone-else")).toBeNull();
     if (admitted) {
+      expect(card).toMatchObject({ previousRunId: f.sourceRunId, commentId: null });
       expect(retryBlocked).toEqual([]);
       expect(retry).toMatchObject({ previousRunId: f.sourceRunId });
       expect(comment).toMatchObject({ previousRunId: f.sourceRunId, commentId: f.commentId });
@@ -1981,6 +1995,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       expect(retry).toBeNull();
       expect(comment).toBeNull();
       expect(taskRetry).toBeNull();
+      expect(card).toBeNull();
     }
     // Der globale Cleanup-Sweep späterer Tests darf diese Zuteilung nicht sehen.
     await db.delete(environmentLeases).where(eq(environmentLeases.heartbeatRunId, f.sourceRunId));

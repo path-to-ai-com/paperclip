@@ -15,7 +15,7 @@ import { preserveNativeFailedWorkspace, preserveTaskRemoteWorkspaceWriter } from
 import { createHash } from "node:crypto";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { canContinueCancelledRun, userStopBoundaryAt } from "./run-cancellation.js";
-import { readQueuedInteractionResponse } from "./queued-interaction-response.js";
+import { queuedInteractionId, readQueuedInteractionResponse } from "./queued-interaction-response.js";
 import { isCancelledNativeStartup, isFailedNativePreparation, isFailedNativePreparationRetryAncestor } from "./cancelled-native-startup.js";
 import { hasNativeLocalProcessStop, hasHistoricalSuspendedNativeSession, nativeRunRefusedBeforeLaunch, recordedLocalExecutionStopped, recordUnidentifiedLocalRunnerStop } from "./native-local-process-stop.js";
 import { completeTerminatedRemoteNativeSessionCleanup, nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
@@ -142,6 +142,10 @@ export async function admitExplicitNativeContinuation(input: {
   /** Internal delivery of an unconsumed, user-authored saved queue entry. */
   queuedCommentRequestId?: string;
   durableChatRequest?: DurableChatWakeupRequest;
+  /** Payload of the wake. Lokaler Patch: Eine angenommene, abgelehnte oder
+   * beantwortete Karte (mutation "interaction") ist eine Antwort des Nutzers wie
+   * ein Kommentar und darf eine gestoppte Ausführung genauso fortsetzen. */
+  wakePayload?: unknown;
   dryRun?: boolean;
   onBlocked?: (reason: string, message: string) => void;
 }): Promise<{ previousRunId: string; commentId: string | null; failedRunId?: string; taskRetryRequestId?: string; queuedCommentInterruptId?: string; readiness?: ContinuationReadiness } | null> {
@@ -150,7 +154,14 @@ export async function admitExplicitNativeContinuation(input: {
   if (input.actorType !== "user" || !actorId) return null;
   const retry = input.reason === "retry_failed_run" &&
     z.string().guid().safeParse(input.failedRunId).success;
-  if (!retry && !input.taskRetryRequestId && !input.queuedCommentInterruptId && (!commentId || !z.string().guid().safeParse(commentId).success ||
+  // Lokaler Patch (JUS-498, 18.12.2026): Ein Weckruf aus einer angenommenen
+  // Karte trägt keine Kommentar-ID. Ohne diesen Zweig blieb er hinter jeder
+  // alten Sperre liegen, obwohl ein Kommentar dieselbe Sperre gelöst hätte.
+  const cardResponse = !retry && !input.taskRetryRequestId && !input.queuedCommentInterruptId && !commentId &&
+    isUserCommentContinuationReason(input.reason) && queuedInteractionId(input.wakePayload)
+    ? await readQueuedInteractionResponse(db, companyId, issueId, input.wakePayload) : null;
+  if (cardResponse && (cardResponse.comment.authorType !== "user" || cardResponse.comment.authorUserId !== actorId)) return null;
+  if (!retry && !input.taskRetryRequestId && !input.queuedCommentInterruptId && !cardResponse && (!commentId || !z.string().guid().safeParse(commentId).success ||
       !isUserCommentContinuationReason(input.reason))) return null;
   const [task] = await db.select().from(issues).where(and(
     eq(issues.companyId, companyId), eq(issues.id, issueId),
@@ -173,7 +184,7 @@ export async function admitExplicitNativeContinuation(input: {
     sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt'->>'actorId' = ${actorId}`,
   )) : [];
   const response = interruptQueue
-    ? await readQueuedInteractionResponse(db, companyId, issueId, interruptQueue.payload) : null;
+    ? await readQueuedInteractionResponse(db, companyId, issueId, interruptQueue.payload) : cardResponse;
   const queuedInterrupt = Boolean(interruptQueue && (response || (commentId &&
     queuedCommentIdsFromWakePayload(interruptQueue.payload).includes(commentId))));
   if (input.queuedCommentInterruptId && !queuedInterrupt) return null;
