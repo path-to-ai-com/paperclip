@@ -205,7 +205,7 @@ export async function admitExplicitNativeContinuation(input: {
   const retry = input.reason === "retry_failed_run" &&
     z.string().guid().safeParse(input.failedRunId).success;
   const decisionResponse = !retry && !input.taskRetryRequestId && !input.queuedCommentInterruptId &&
-    !input.queuedCommentRequestId && !commentId && input.reason === "issue_commented" && input.interactionPayload
+    !input.queuedCommentRequestId && !commentId && isUserCommentContinuationReason(input.reason) && input.interactionPayload
     ? await readQueuedInteractionResponse(db, companyId, issueId, input.interactionPayload) : null;
   const decided = decisionResponse && decisionResponse.comment.authorType === "user" &&
     decisionResponse.comment.authorUserId === actorId && !decisionResponse.toolActionOutcome ? decisionResponse : null;
