@@ -774,7 +774,24 @@ export function isReviewClaimWakeContext(
   return (
     isReviewReworkWakeContext(contextSnapshot) ||
     isIssueReviewPathRecoveryRun(contextSnapshot) ||
-    contextSnapshot?.source === "tool_action_review"
+    contextSnapshot?.source === "tool_action_review" ||
+    isCockpitDecisionWakeContext(contextSnapshot)
+  );
+}
+
+// Lokaler Patch: Eine Entscheidung im Growth OS (Abnahme oder Nacharbeit), die das
+// Plugin cockpit-continuation zustellt, startet die Umsetzung. Das Ticket wartete
+// bis dahin in Prüfung auf genau diese Entscheidung (Anlass EMC-16, 21.12.2026).
+export const COCKPIT_CONTINUATION_PLUGIN_KEY = "pathtoai.cockpit-continuation";
+
+export function isCockpitDecisionWakeContext(
+  contextSnapshot: Record<string, unknown> | null | undefined,
+) {
+  const wakeReason = readNonEmptyString(contextSnapshot?.wakeReason);
+  return (
+    contextSnapshot?.pluginKey === COCKPIT_CONTINUATION_PLUGIN_KEY &&
+    wakeReason !== null &&
+    wakeReason.startsWith("cockpit_")
   );
 }
 

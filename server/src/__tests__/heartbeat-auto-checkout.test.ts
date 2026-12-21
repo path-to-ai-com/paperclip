@@ -106,6 +106,7 @@ describe("shouldAutoCheckoutIssueForWake", () => {
   it.each([
     { wakeReason: "issue_review_path_lost", reviewPathRecoveryAttempt: 1 },
     { wakeReason: "issue_commented", source: "tool_action_review", interactionId: "i-1", interactionStatus: "accepted" },
+    { wakeReason: "cockpit_accepted", wakeSource: "assignment", source: "cockpit:c-1:80", pluginKey: "pathtoai.cockpit-continuation" },
   ])("checks out a review issue for a run that works on it: %j", contextSnapshot => {
     expect(shouldAutoCheckoutIssueForWake({
       contextSnapshot, issueStatus: "in_review",
@@ -124,6 +125,20 @@ describe("shouldAutoCheckoutIssueForWake", () => {
     expect(shouldAutoCheckoutIssueForWake({
       contextSnapshot: { wakeReason: "issue_commented", source: "tool_action_review" }, issueStatus: "in_review",
       issueAssigneeAgentId: "another-agent", isDependencyReady: true, agentId: "agent-1",
+    })).toBe(false);
+  });
+
+  it("does not take a review issue through a cockpit wake from another plugin", () => {
+    expect(shouldAutoCheckoutIssueForWake({
+      contextSnapshot: { wakeReason: "cockpit_accepted", pluginKey: "someone.else" }, issueStatus: "in_review",
+      issueAssigneeAgentId: "agent-1", isDependencyReady: true, agentId: "agent-1",
+    })).toBe(false);
+  });
+
+  it("does not reopen a done issue through a cockpit decision", () => {
+    expect(shouldAutoCheckoutIssueForWake({
+      contextSnapshot: { wakeReason: "cockpit_accepted", pluginKey: "pathtoai.cockpit-continuation" }, issueStatus: "done",
+      issueAssigneeAgentId: "agent-1", isDependencyReady: true, agentId: "agent-1",
     })).toBe(false);
   });
 });
