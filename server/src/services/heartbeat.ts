@@ -16,7 +16,7 @@ import { registerDeferredReceiptWork } from "./heartbeat/deferred-receipt-work.j
 import { registerProviderLimitResumeWork, type PrepareChatRetry } from "./native-runtime/provider-limit-resume.js";
 import { reconcileTaskChatRetryReceipts } from "./task-retry.js";
 import { registerIssueRecoveryWork } from "./recovery/work.js";
-import { isIssueReviewPathRecoveryRun } from "./recovery/review-path-recovery.js";
+import { recordCheckoutOrigin } from "./review-return.js";
 import { registerRunDispatchWork } from "./heartbeat/dispatch-work.js";
 import { listUndispatchedQueuedRuns } from "./queued-run-dispatch-liveness.js";
 import { NATIVE_RETAINED_OWNER_WAIT } from "./native-runtime/native-controller-recovery.js";
@@ -768,14 +768,15 @@ export function shouldAutoCheckoutIssueForWake(input: {
   if (executionState?.status === "pending") return false;
 
   const issueStatus = readNonEmptyString(input.issueStatus);
-  const reviewRework =
-    issueStatus === "in_review" && isReviewClaimWakeContext(input.contextSnapshot);
+  // Lokaler Patch: in_review zählt wie jeder andere offene Status. Arbeitet der
+  // zuständige Agent am Ticket, steht es auf in_progress, egal was ihn geweckt hat.
+  // Zurück nach in_review: review-return.ts.
   if (
     issueStatus !== "todo" &&
     issueStatus !== "backlog" &&
     issueStatus !== "blocked" &&
     issueStatus !== "in_progress" &&
-    !reviewRework
+    issueStatus !== "in_review"
   ) {
     return false;
   }
@@ -789,49 +790,6 @@ export function shouldAutoCheckoutIssueForWake(input: {
   if (wakeReason.startsWith("execution_")) return false;
 
   return true;
-}
-
-// Lokaler Patch: Ein Mensch hat ein Ticket in Prüfung kommentiert. Der Lauf, der
-// daraufhin startet, ist Nacharbeit und holt das Ticket zurück nach in_progress.
-export const REVIEW_REWORK_CONTEXT_KEY = "reviewReworkRequested";
-
-export function isReviewReworkWakeContext(
-  contextSnapshot: Record<string, unknown> | null | undefined,
-) {
-  return contextSnapshot?.[REVIEW_REWORK_CONTEXT_KEY] === true;
-}
-
-// Lokaler Patch: Auch diese Läufe arbeiten am Ticket und holen es aus
-// der Prüfung nach in_progress, damit das Board die laufende Arbeit zeigt:
-// - die Reparatur nach verlorenem Review-Pfad (issue_review_path_lost),
-// - die Zustellung eines Tool-Freigabe-Ergebnisses (source tool_action_review),
-//   deren Kontext kein mutation: "interaction" trägt und deshalb nicht als
-//   Fortsetzung nach einer Freigabe gilt.
-export function isReviewClaimWakeContext(
-  contextSnapshot: Record<string, unknown> | null | undefined,
-) {
-  return (
-    isReviewReworkWakeContext(contextSnapshot) ||
-    isIssueReviewPathRecoveryRun(contextSnapshot) ||
-    contextSnapshot?.source === "tool_action_review" ||
-    isCockpitDecisionWakeContext(contextSnapshot)
-  );
-}
-
-// Lokaler Patch: Eine Entscheidung im Growth OS (Abnahme oder Nacharbeit), die das
-// Plugin cockpit-continuation zustellt, startet die Umsetzung. Das Ticket wartete
-// bis dahin in Prüfung auf genau diese Entscheidung (Anlass EMC-16, 21.12.2026).
-export const COCKPIT_CONTINUATION_PLUGIN_KEY = "pathtoai.cockpit-continuation";
-
-export function isCockpitDecisionWakeContext(
-  contextSnapshot: Record<string, unknown> | null | undefined,
-) {
-  const wakeReason = readNonEmptyString(contextSnapshot?.wakeReason);
-  return (
-    contextSnapshot?.pluginKey === COCKPIT_CONTINUATION_PLUGIN_KEY &&
-    wakeReason !== null &&
-    wakeReason.startsWith("cockpit_")
-  );
 }
 
 export function resolvedInteractionCheckoutExpectedStatuses() {
@@ -2502,6 +2460,7 @@ export function heartbeatService(
             );
           });
           context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
+          await recordCheckoutOrigin(db, run.id, context, issueContext.status, true);
         } catch (error) {
           if (!isCheckoutConflictError(error)) throw error;
           const staleness = await runDispatch.cancelStaleQueuedRun({
@@ -2541,13 +2500,12 @@ export function heartbeatService(
                   "todo",
                   "backlog",
                   "blocked",
-                  ...(issueContext.status === "in_review" && isReviewClaimWakeContext(context)
-                    ? ["in_review"]
-                    : []),
+                  "in_review",
                 ],
             run.id,
           ));
           context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
+          await recordCheckoutOrigin(db, run.id, context, issueContext.status);
         } catch (error) {
           if (!isCheckoutConflictError(error)) throw error;
           context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = false;

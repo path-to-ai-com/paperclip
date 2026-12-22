@@ -6,7 +6,7 @@ import {
 describe("shouldAutoCheckoutIssueForWake", () => {
   it.each([
     { issueAssigneeAgentId: "another-agent" }, { isDependencyReady: false },
-    { issueStatus: "done" }, { issueStatus: "cancelled" }, { issueStatus: "in_review" },
+    { issueStatus: "done" }, { issueStatus: "cancelled" },
     { contextSnapshot: {} }, { contextSnapshot: { wakeReason: "issue_comment_mentioned" } },
     { contextSnapshot: { wakeReason: "source_scoped_recovery_action" } },
     { contextSnapshot: { wakeReason: "execution_resumed" } },
@@ -62,83 +62,32 @@ describe("shouldAutoCheckoutIssueForWake", () => {
     })).toBe(false);
   });
 
-  // Lokaler Patch: Nacharbeit nach einem Kommentar im Review.
-  it("checks out a review issue when a human comment asked for rework", () => {
-    expect(shouldAutoCheckoutIssueForWake({
-      contextSnapshot: { wakeReason: "issue_commented", reviewReworkRequested: true },
-      issueStatus: "in_review",
-      issueAssigneeAgentId: "agent-1",
-      isDependencyReady: true,
-      agentId: "agent-1",
-    })).toBe(true);
-  });
-
-  it("leaves a review issue in review for a comment wake without the rework marker", () => {
-    expect(shouldAutoCheckoutIssueForWake({
-      contextSnapshot: { wakeReason: "issue_commented" },
-      issueStatus: "in_review",
-      issueAssigneeAgentId: "agent-1",
-      isDependencyReady: true,
-      agentId: "agent-1",
-    })).toBe(false);
-  });
-
-  it("does not reopen a done issue through the rework marker", () => {
-    expect(shouldAutoCheckoutIssueForWake({
-      contextSnapshot: { wakeReason: "issue_commented", reviewReworkRequested: true },
-      issueStatus: "done",
-      issueAssigneeAgentId: "agent-1",
-      isDependencyReady: true,
-      agentId: "agent-1",
-    })).toBe(false);
-  });
-
-  it("does not take over a review issue assigned to another agent", () => {
-    expect(shouldAutoCheckoutIssueForWake({
-      contextSnapshot: { wakeReason: "issue_commented", reviewReworkRequested: true },
-      issueStatus: "in_review",
-      issueAssigneeAgentId: "another-agent",
-      isDependencyReady: true,
-      agentId: "agent-1",
-    })).toBe(false);
-  });
-  // Lokaler Patch: Reparatur- und Zustell-Läufe holen das Ticket aus der Prüfung.
+  // Lokaler Patch: Arbeitet der zuständige Agent, steht das Ticket auf in_progress.
+  // Der Weckgrund spielt dafür keine Rolle, auch keiner, den es noch nicht gibt.
   it.each([
+    { wakeReason: "issue_commented", source: "issue.comment" },
+    { wakeReason: "issue_commented", source: "issue.interaction.withdraw" },
+    { wakeReason: "issue_commented", source: "tool_action_review" },
     { wakeReason: "issue_review_path_lost", reviewPathRecoveryAttempt: 1 },
-    { wakeReason: "issue_commented", source: "tool_action_review", interactionId: "i-1", interactionStatus: "accepted" },
-    { wakeReason: "cockpit_accepted", wakeSource: "assignment", source: "cockpit:c-1:80", pluginKey: "pathtoai.cockpit-continuation" },
-  ])("checks out a review issue for a run that works on it: %j", contextSnapshot => {
+    { wakeReason: "issue_monitor_due", source: "issue.monitor" },
+    { wakeReason: "issue_children_completed" },
+    { wakeReason: "cockpit_accepted", pluginKey: "pathtoai.cockpit-continuation" },
+    { wakeReason: "some_future_reason" },
+  ])("checks out a review issue whatever woke its agent: %j", contextSnapshot => {
     expect(shouldAutoCheckoutIssueForWake({
       contextSnapshot, issueStatus: "in_review",
       issueAssigneeAgentId: "agent-1", isDependencyReady: true, agentId: "agent-1",
     })).toBe(true);
   });
 
-  it("does not reopen a done issue through a review-path recovery wake", () => {
+  it.each([
+    { issueStatus: "done" }, { issueStatus: "cancelled" }, { issueAssigneeAgentId: "another-agent" },
+    { isDependencyReady: false }, { contextSnapshot: { wakeReason: "issue_comment_mentioned" } },
+    { contextSnapshot: { wakeReason: "context_compaction", contextCompactionRequestId: "req-1" } },
+  ])("keeps the general limits for a review issue: %j", override => {
     expect(shouldAutoCheckoutIssueForWake({
-      contextSnapshot: { wakeReason: "issue_review_path_lost" }, issueStatus: "done",
-      issueAssigneeAgentId: "agent-1", isDependencyReady: true, agentId: "agent-1",
-    })).toBe(false);
-  });
-
-  it("does not take over a review issue of another agent through a tool-action delivery", () => {
-    expect(shouldAutoCheckoutIssueForWake({
-      contextSnapshot: { wakeReason: "issue_commented", source: "tool_action_review" }, issueStatus: "in_review",
-      issueAssigneeAgentId: "another-agent", isDependencyReady: true, agentId: "agent-1",
-    })).toBe(false);
-  });
-
-  it("does not take a review issue through a cockpit wake from another plugin", () => {
-    expect(shouldAutoCheckoutIssueForWake({
-      contextSnapshot: { wakeReason: "cockpit_accepted", pluginKey: "someone.else" }, issueStatus: "in_review",
-      issueAssigneeAgentId: "agent-1", isDependencyReady: true, agentId: "agent-1",
-    })).toBe(false);
-  });
-
-  it("does not reopen a done issue through a cockpit decision", () => {
-    expect(shouldAutoCheckoutIssueForWake({
-      contextSnapshot: { wakeReason: "cockpit_accepted", pluginKey: "pathtoai.cockpit-continuation" }, issueStatus: "done",
-      issueAssigneeAgentId: "agent-1", isDependencyReady: true, agentId: "agent-1",
+      contextSnapshot: { wakeReason: "issue_commented" }, issueStatus: "in_review",
+      issueAssigneeAgentId: "agent-1", isDependencyReady: true, agentId: "agent-1", ...override,
     })).toBe(false);
   });
 });

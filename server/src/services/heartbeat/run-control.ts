@@ -1,4 +1,5 @@
 import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
+import { returnIssueToReviewAfterRun } from "../review-return.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { observeStoppedWorkspaceRecovery } from "../workspace-recovery.js";
 import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellation-notifications.js";
@@ -1033,6 +1034,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">,
     options: { suppressImmediateRecovery?: boolean; resumeStrandedQueue?: boolean; deferredPostCommitEffects?: WakeQueuePostCommitEffect[] } = {},
   ) {
+    // Lokaler Patch. Ein Fehler hier darf die Freigabe des Laufs nicht aufhalten.
+    await returnIssueToReviewAfterRun(db, run).catch((err) => {
+      logger.warn({ err, runId: run.id }, "Failed to return the issue to review after its run");
+    });
     try {
       const [source] = await db.select({
         errorCode: heartbeatRuns.errorCode,
