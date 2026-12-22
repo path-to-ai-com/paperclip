@@ -608,7 +608,8 @@ export function createHeartbeatScheduling(
   function issueMonitorClaimCondition(claimed: IssueMonitorDispatchRow) {
     return and(eq(issues.id, claimed.id), eq(issues.companyId, claimed.companyId),
       eq(issues.assigneeAgentId, claimed.assigneeAgentId!), isNull(issues.assigneeUserId),
-      eq(issues.status, claimed.status), eq(issues.monitorNextCheckAt, claimed.monitorNextCheckAt!),
+      // Lokaler Patch: Der geweckte Lauf kann das Ticket schon auf in_progress geholt haben.
+      inArray(issues.status, [claimed.status, "in_progress"]), eq(issues.monitorNextCheckAt, claimed.monitorNextCheckAt!),
       eq(issues.monitorWakeRequestedAt, claimed.monitorWakeRequestedAt!));
   }
 
