@@ -43,38 +43,45 @@ export async function recordCheckoutOrigin(
 export async function returnIssueToReviewAfterRun(
   db: Db, runRef: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">,
 ): Promise<boolean> {
+  const heldByRun = and(
+    eq(issues.companyId, runRef.companyId),
+    eq(issues.executionRunId, runRef.id),
+    eq(issues.status, "in_progress"),
+    eq(issues.assigneeAgentId, heartbeatRuns.agentId),
+    isNull(issues.conversationAgentId),
+    inArray(heartbeatRuns.status, FINISHED_STATUSES),
+    // Native Läufe legen den Status in ihrem eigenen Abschluss fest.
+    ne(heartbeatRuns.runtimeMode, "native"),
+  );
+  const [candidate] = await db.select({
+    issue: { id: issues.id, companyId: issues.companyId },
+    run: { id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status },
+  }).from(issues).innerJoin(heartbeatRuns, eq(heartbeatRuns.id, issues.executionRunId)).where(heldByRun);
+  if (!candidate) return false;
+  const { issue: { id: issueId, companyId }, run } = candidate;
+
+  const [origin] = await db.select({
+    fromReview: sql<boolean>`(${heartbeatRuns.contextSnapshot}->>${CHECKED_OUT_FROM_REVIEW_KEY}::text) = 'true'`,
+  }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId),
+    sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${issueId}::text`,
+    sql`${heartbeatRuns.contextSnapshot} ? ${CHECKED_OUT_FROM_REVIEW_KEY}::text`,
+  )).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+  if (!origin?.fromReview) return false;
+
+  const [successor] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.retryOfRunId, run.id),
+    inArray(heartbeatRuns.status, ["scheduled_retry", "queued", "running"]),
+  )).limit(1);
+  if (successor) return false;
+
   const publications: ActivityPublication[] = [];
   const returned = await db.transaction(async (tx) => {
-    const [held] = await tx.select({ issue: issues, run: { id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status } })
+    const [held] = await tx.select({ issue: issues })
       .from(issues).innerJoin(heartbeatRuns, eq(heartbeatRuns.id, issues.executionRunId))
-      .where(and(
-        eq(issues.companyId, runRef.companyId),
-        eq(issues.executionRunId, runRef.id),
-        eq(issues.status, "in_progress"),
-        eq(issues.assigneeAgentId, heartbeatRuns.agentId),
-        isNull(issues.conversationAgentId),
-        inArray(heartbeatRuns.status, FINISHED_STATUSES),
-        // Native Läufe legen den Status in ihrem eigenen Abschluss fest.
-        ne(heartbeatRuns.runtimeMode, "native"),
-      ))
-      .for("update", { of: issues });
+      .where(heldByRun).for("update", { of: issues });
     if (!held) return false;
-    const { issue, run } = held;
-
-    const [origin] = await tx.select({
-      fromReview: sql<boolean>`(${heartbeatRuns.contextSnapshot}->>${CHECKED_OUT_FROM_REVIEW_KEY}::text) = 'true'`,
-    }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, issue.companyId),
-      sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${issue.id}::text`,
-      sql`${heartbeatRuns.contextSnapshot} ? ${CHECKED_OUT_FROM_REVIEW_KEY}::text`,
-    )).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
-    if (!origin?.fromReview) return false;
-
-    const [successor] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.retryOfRunId, run.id),
-      inArray(heartbeatRuns.status, ["scheduled_retry", "queued", "running"]),
-    )).limit(1);
-    if (successor) return false;
+    const { issue } = held;
 
     const service = issueService(tx as unknown as Db);
     if (run.status !== "succeeded") {
