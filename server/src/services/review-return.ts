@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { issueService } from "./issues.js";
@@ -6,12 +6,14 @@ import { issueService } from "./issues.js";
 // Lokaler Patch: In Progress heißt, dass gerade ein Agent am Ticket arbeitet. Der
 // Laufbeginn holt es dafür aus der Prüfung (shouldAutoCheckoutIssueForWake). Legt
 // der Agent bis zum Laufende keinen Status fest, etwa weil er nur nachgesehen hat,
-// ob eine Antwort da ist, geht das Ticket zurück in die Prüfung, sofern dort noch
-// etwas wartet (Karte, Freigabe, Wiedervorlage). Wartet nichts mehr, bleibt es auf
-// in_progress und Paperclip fragt den Agent wie sonst nach dem nächsten Schritt.
+// ob eine Antwort da ist, geht das Ticket dorthin zurück. Prüft es dort niemand mehr,
+// fragt Paperclip den Agent wie sonst (issue_review_path_lost).
 export const CHECKED_OUT_FROM_REVIEW_KEY = "paperclipCheckedOutFromReview";
 
-const FINISHED_STATUSES = new Set(["succeeded", "failed", "cancelled", "timed_out", "interrupted"]);
+const FINISHED_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];
+
+// Ein eingeplanter oder laufender Lauf ist kein Warten: dort geht die Arbeit weiter.
+const WORK_PATHS = new Set(["active_run", "queued_wake", "recovery"]);
 
 /**
  * Hält am Lauf fest, woher er das Ticket geholt hat, sofort gespeichert, damit es
@@ -20,9 +22,11 @@ const FINISHED_STATUSES = new Set(["succeeded", "failed", "cancelled", "timed_ou
  */
 export async function recordCheckoutOrigin(
   db: Db, runId: string, context: Record<string, unknown>, statusBefore: string,
+  answeredInteraction = false,
 ) {
   if (statusBefore === "in_progress") return;
-  const fromReview = statusBefore === "in_review";
+  // Eine beantwortete Karte ist der Auftrag weiterzuarbeiten, kein Nachsehen.
+  const fromReview = statusBefore === "in_review" && !answeredInteraction;
   context[CHECKED_OUT_FROM_REVIEW_KEY] = fromReview;
   await db.update(heartbeatRuns).set({
     contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb)
@@ -39,25 +43,23 @@ export async function recordCheckoutOrigin(
 export async function returnIssueToReviewAfterRun(
   db: Db, runRef: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">,
 ): Promise<boolean> {
-  const [run] = await db.select({
-    id: heartbeatRuns.id,
-    agentId: heartbeatRuns.agentId,
-    status: heartbeatRuns.status,
-    runtimeMode: heartbeatRuns.runtimeMode,
-    issueId: sql<string | null>`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId')`,
-  }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.id, runRef.id), eq(heartbeatRuns.companyId, runRef.companyId)));
-  // Native Läufe legen den Status in ihrem eigenen Abschluss fest.
-  if (!run?.issueId || run.runtimeMode === "native" || !FINISHED_STATUSES.has(run.status)) return false;
-
   const publications: ActivityPublication[] = [];
   const returned = await db.transaction(async (tx) => {
-    const [issue] = await tx.select().from(issues)
-      .where(and(sql`${issues.id}::text = ${run.issueId}`, eq(issues.companyId, runRef.companyId),
-        eq(issues.status, "in_progress"), eq(issues.executionRunId, run.id),
-        eq(issues.assigneeAgentId, run.agentId)))
-      .for("update");
-    if (!issue || issue.conversationAgentId) return false;
+    const [held] = await tx.select({ issue: issues, run: { id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status } })
+      .from(issues).innerJoin(heartbeatRuns, eq(heartbeatRuns.id, issues.executionRunId))
+      .where(and(
+        eq(issues.companyId, runRef.companyId),
+        eq(issues.executionRunId, runRef.id),
+        eq(issues.status, "in_progress"),
+        eq(issues.assigneeAgentId, heartbeatRuns.agentId),
+        isNull(issues.conversationAgentId),
+        inArray(heartbeatRuns.status, FINISHED_STATUSES),
+        // Native Läufe legen den Status in ihrem eigenen Abschluss fest.
+        ne(heartbeatRuns.runtimeMode, "native"),
+      ))
+      .for("update", { of: issues });
+    if (!held) return false;
+    const { issue, run } = held;
 
     const [origin] = await tx.select({
       fromReview: sql<boolean>`(${heartbeatRuns.contextSnapshot}->>${CHECKED_OUT_FROM_REVIEW_KEY}::text) = 'true'`,
@@ -75,12 +77,16 @@ export async function returnIssueToReviewAfterRun(
     if (successor) return false;
 
     const service = issueService(tx as unknown as Db);
-    // Die Zeile wird mitgegeben: gespeichert steht das Ticket noch auf in_progress.
-    const asReview = { ...issue, status: "in_review", externalConversationState: null };
-    const attention = await service.listReviewAttention(
-      issue.companyId, [asReview], tx, { preloaded: { reviewIssues: [asReview] } },
-    );
-    if (attention.get(issue.id)?.state !== "covered") return false;
+    if (run.status !== "succeeded") {
+      // Abgebrochene Arbeit wird aus in_progress nachgeholt. Zurück in die Prüfung
+      // geht sie nur, wenn dort noch etwas wartet (Karte, Freigabe, Wiedervorlage).
+      // Die Zeile wird mitgegeben: gespeichert steht das Ticket noch auf in_progress.
+      const asReview = { ...issue, status: "in_review", externalConversationState: null };
+      const attention = await service.listReviewAttention(
+        issue.companyId, [asReview], tx, { preloaded: { reviewIssues: [asReview] } },
+      );
+      if (!attention.get(issue.id)?.paths.some((path) => !WORK_PATHS.has(path.kind))) return false;
+    }
 
     const updated = await service.update(issue.id, { status: "in_review" }, tx, publications);
     if (!updated) return false;

@@ -2460,7 +2460,7 @@ export function heartbeatService(
             );
           });
           context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;
-          await recordCheckoutOrigin(db, run.id, context, issueContext.status);
+          await recordCheckoutOrigin(db, run.id, context, issueContext.status, true);
         } catch (error) {
           if (!isCheckoutConflictError(error)) throw error;
           const staleness = await runDispatch.cancelStaleQueuedRun({

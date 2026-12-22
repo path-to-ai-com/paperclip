@@ -49,6 +49,19 @@ describe("returnIssueToReviewAfterRun", () => {
     expect(rows.some(row => row.action === "issue.updated" && row.details?.source === "heartbeat.review_return")).toBe(true);
   });
 
+  it("returns it when nothing waits there either, so the review recovery can ask", async () => {
+    const f = await finishedRun({ waiting: false });
+    expect(await returnIssueToReviewAfterRun(db, f.run)).toBe(true);
+    expect(await f.status()).toBe("in_review");
+  });
+
+  it("stays in progress after a run that continued from an answered card", async () => {
+    const f = await finishedRun();
+    await recordCheckoutOrigin(db, f.run.id, {}, "in_review", true);
+    expect(await returnIssueToReviewAfterRun(db, f.run)).toBe(false);
+    expect(await f.status()).toBe("in_progress");
+  });
+
   it.each(["failed", "cancelled", "timed_out"])("returns it as well after a %s run", async status => {
     const f = await finishedRun({ run: { status } });
     expect(await returnIssueToReviewAfterRun(db, f.run)).toBe(true);
@@ -89,7 +102,7 @@ describe("returnIssueToReviewAfterRun", () => {
   it.each([
     { name: "a native run", overrides: { run: { runtimeMode: "native" } } },
     { name: "a run that did not start from review", overrides: { from: "todo" as const } },
-    { name: "a run that left nothing to wait for", overrides: { waiting: false } },
+    { name: "a failed run with nothing waiting in review", overrides: { waiting: false, run: { status: "failed" } } },
   ])("does not touch the issue after $name", async ({ overrides }) => {
     const f = await finishedRun(overrides);
     expect(await returnIssueToReviewAfterRun(db, f.run)).toBe(false);
