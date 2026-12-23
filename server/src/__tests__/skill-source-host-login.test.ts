@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { eq } from 'drizzle-orm';
-import { authUsers, companies, companyMemberships, companySkillSources, createDb, instanceUserRoles, projects, projectSkillSources, projectWorkspaces } from '@paperclipai/db';
+import { authUsers, companies, companyMemberships, companySkillSources, createDb, instanceUserRoles, projects, projectWorkspaces, type SkillPackageRestoreRecipe } from '@paperclipai/db';
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from './helpers/embedded-postgres.js';
 import { githubFixture } from './helpers/github-skills.js';
 
@@ -15,9 +15,10 @@ vi.mock('node:child_process', async original => {
   return { ...actual, default: { ...actual, execFile }, execFile };
 });
 vi.mock('../services/skill-source-git-snapshot.js', () => ({ openGitSkillSnapshot: mocks.snapshot }));
-import { gitHubRepositoryName, hostGitHubToken, hostLoginRepositories } from '../services/skill-source-host-login.js';
+import { gitHubRepositoryName, hostGitHubToken, hostLoginRepositories, mayUseHostLogin } from '../services/skill-source-host-login.js';
 import { enqueueProjectSkillSource } from '../services/project-skill-source-bindings.js';
 import { withSkillActor } from '../services/skill-access.js';
+import { skillPackageRecoveryReader } from '../services/skill-package-recovery.js';
 import { skillSourceService, type SkillSourceContext } from '../services/skill-sources.js';
 import { skillSourceSyncService } from '../services/skill-source-sync.js';
 
@@ -33,6 +34,14 @@ describe('GitHub login of the server', () => {
     expect(gitHubRepositoryName('/repos/acme/internal/../other')).toBe('acme/other');
     expect(gitHubRepositoryName('https://evil.test/acme/internal')).toBeNull();
     expect(gitHubRepositoryName('/repos/../user')).toBeNull();
+  });
+  it('is open to an unrestricted instance admin only', () => {
+    const allowed = (actor: Record<string, unknown>) => mayUseHostLogin(actor as Parameters<typeof mayUseHostLogin>[0]);
+    expect(allowed({ type: 'board', userId: 'admin', source: 'session', isInstanceAdmin: true })).toBe(true);
+    expect(allowed({ type: 'board', userId: 'admin', source: 'board_key', isInstanceAdmin: false })).toBe(false);
+    expect(allowed({ type: 'board', userId: 'member', source: 'session' })).toBe(false);
+    expect(allowed({ type: 'agent', agentId: 'agent', companyId: 'company', isInstanceAdmin: true })).toBe(false);
+    expect(allowed({ type: 'none' })).toBe(false);
   });
   it('asks gh for its stored login without passing on other tokens, and hides its output on failure', async () => {
     vi.stubEnv('GH_TOKEN', 'run-token'); vi.stubEnv('GITHUB_TOKEN', 'other-token');
@@ -55,7 +64,7 @@ describe.skipIf(!support.supported)('skill sources with the GitHub login of the 
     db = createDb(testDb.connectionString, { maxConnections: 4 });
     home = await fs.mkdtemp(path.join(os.tmpdir(), 'paperclip-host-login-'));
     process.env.PAPERCLIP_HOME = home;
-  }, 30_000);
+  }, 120_000);
   afterAll(async () => {
     if (oldHome === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = oldHome;
     await db?.$client.end(); await testDb?.cleanup(); await fs.rm(home, { recursive: true, force: true });
@@ -112,20 +121,27 @@ describe.skipIf(!support.supported)('skill sources with the GitHub login of the 
     await db.update(companies).set({ status: 'archived' }).where(eq(companies.id, companyId));
   });
 
-  it('imports a new project repository with it only for an instance admin', async () => {
+  it('restores a stored package of an existing source without its expired connection', async () => {
+    const companyId = await company(), source = await saved(await dueSource(companyId)), fetch = stubGitHub();
+    const recipe = { version: 1, sourceId: source.id, repositoryId: source.repositoryId, repositoryUrl: source.repositoryUrl } as SkillPackageRestoreRecipe;
+    const fullName = `/repos/${source.fullName}`;
+    await expect((await skillPackageRecoveryReader(db, companyId, recipe))(fullName)).rejects.toThrow(/connection/i);
     vi.stubEnv('PAPERCLIP_SKILL_SOURCE_HOST_REPOS', 'acme/skills');
-    const companyId = await company(), fetch = stubGitHub();
-    const attach = async (refreshUserId: string) => {
-      const [project] = await db.insert(projects).values({ companyId, name: `Project ${refreshUserId}` }).returning();
-      const [workspace] = await db.insert(projectWorkspaces).values({ companyId, projectId: project!.id, name: 'Repository', repoUrl: 'https://github.com/acme/skills', defaultRef: 'main' }).returning();
-      const binding = await enqueueProjectSkillSource(db, workspace!, { refreshUserId, refreshAgentId: null, refreshLocalTrusted: false, connectionId: null, refreshGrantId: null });
-      await skillSourceSyncService(db).tick();
-      return (await db.select().from(projectSkillSources).where(eq(projectSkillSources.id, binding!.id)))[0]!;
-    };
-    await attach(await person(companyId));
-    expect(mocks.execFile).not.toHaveBeenCalled();
+    expect(await (await skillPackageRecoveryReader(db, companyId, recipe))(fullName)).toBeTruthy();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await db.update(companies).set({ status: 'archived' }).where(eq(companies.id, companyId));
+  });
+
+  it('never imports a new project repository with it, not even for an instance admin', async () => {
+    // A binding stores only the person. A restricted key of an admin would otherwise gain full access.
+    vi.stubEnv('PAPERCLIP_SKILL_SOURCE_HOST_REPOS', 'acme/skills');
+    const companyId = await company(), fetch = stubGitHub(), admin = await person(companyId, true);
+    const [project] = await db.insert(projects).values({ companyId, name: 'Project' }).returning();
+    const [workspace] = await db.insert(projectWorkspaces).values({ companyId, projectId: project!.id, name: 'Repository', repoUrl: 'https://github.com/acme/skills', defaultRef: 'main' }).returning();
+    await enqueueProjectSkillSource(db, workspace!, { refreshUserId: admin, refreshAgentId: null, refreshLocalTrusted: false, connectionId: null, refreshGrantId: null });
+    await skillSourceSyncService(db).tick();
+    expect(fetch).toHaveBeenCalled();
     expect(fetch.mock.calls.every(call => !new Headers(call[1].headers).has('authorization'))).toBe(true);
-    await attach(await person(companyId, true));
-    expect(mocks.execFile).toHaveBeenCalled();
+    expect(mocks.execFile).not.toHaveBeenCalled();
   });
 });

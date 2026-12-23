@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import type { Request } from 'express';
 import { unprocessable } from '../errors.js';
 
 /**
@@ -25,6 +26,15 @@ export function gitHubRepositoryName(location: string): string | null {
 export function usesHostLogin(location: string): boolean {
   const name = gitHubRepositoryName(location);
   return name !== null && hostLoginRepositories().has(name);
+}
+
+/**
+ * Members read private repositories with their own connection only; otherwise anyone in a
+ * company could open the repositories the server login reaches. Restricted keys of an
+ * instance admin arrive here without `isInstanceAdmin`.
+ */
+export function mayUseHostLogin(actor: Request['actor']): boolean {
+  return actor.type === 'board' && actor.isInstanceAdmin === true;
 }
 
 /** Token of `gh auth login` on the server. Never logged; provider output is not passed on. */

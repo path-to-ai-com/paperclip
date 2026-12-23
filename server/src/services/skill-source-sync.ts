@@ -7,7 +7,7 @@ import { admitDeferredSkillImports, lockSkillImportQueue, SKILL_IMPORT_CAPACITY_
 import { randomUUID } from 'node:crypto';
 import { skillSourceRetryAt } from './skill-source-retry.js';
 import { and, asc, eq, inArray, isNotNull, isNull, lte, or, sql } from 'drizzle-orm';
-import { activityLog, agents, authUsers, heartbeatRuns, companies, companyMemberships, instanceUserRoles, companySkillSources, companySkillSourceEntries,
+import { activityLog, agents, authUsers, heartbeatRuns, companies, companyMemberships, companySkillSources, companySkillSourceEntries,
   projectSkillSources, projectWorkspaces, projects, type Db } from '@paperclipai/db';
 import type { ProjectSkillRepository } from '@paperclipai/shared';
 import { authorizationService, type AuthorizationActor } from './authorization.js';
@@ -104,13 +104,8 @@ function setupActor(setup: Setup): AuthorizationActor {
     onBehalfOfUserId: setup.refreshUserId === 'local-board' ? null : setup.refreshUserId, source: 'agent_key' }
     : { type: 'board', userId: setup.refreshUserId, source: setup.refreshLocalTrusted ? 'local_implicit' : 'session', companyIds: [setup.companyId] };
 }
-/** An instance admin may add the listed repositories to any company without a personal connection. */
-async function setupByInstanceAdmin(db: Db, setup: Setup): Promise<boolean> {
-  if (!setup.refreshUserId || setup.refreshAgentId) return false;
-  const [role] = await db.select({ id: instanceUserRoles.id }).from(instanceUserRoles)
-    .where(and(eq(instanceUserRoles.userId, setup.refreshUserId), eq(instanceUserRoles.role, 'instance_admin')));
-  return Boolean(role);
-}
+/** `hostLogin` only for a source that already exists: a project binding keeps no record of how its
+ * setup person was authenticated, so it must not reach the repositories of the server login. */
 export async function skillSourceSetupContext(db: Db, setup: Setup, reading: { hostLogin?: boolean } = {}): Promise<SkillSourceContext> {
   if (!setup.refreshUserId && !setup.refreshLocalTrusted) throw forbidden('Choose a GitHub connection to enable automatic updates.');
   if (!setup.refreshLocalTrusted) {
@@ -210,7 +205,7 @@ export function skillSourceSyncService(db: Db, options: { context?: (setup: Setu
         const actor = setupActor(binding);
         if (!(await authorizationService(db).decide({ actor, action: 'project:read', resource: { type: 'project', companyId: binding.companyId, projectId: binding.projectId } })).allowed) throw forbidden('Project access changed. Choose an authorized GitHub connection to retry.');
       }
-      const context = await contextFor(binding, { hostLogin: await setupByInstanceAdmin(db, binding) });
+      const context = await contextFor(binding);
       await context.authorize('skills.import', { sourceType: 'git', sourceLocator: binding.repositoryUrl });
       await reserveInitialSkillWork(db, binding, token, now);
       const reader = context.read(binding.connectionId);
