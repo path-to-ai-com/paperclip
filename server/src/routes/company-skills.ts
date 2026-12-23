@@ -353,6 +353,10 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     };
   }
 
+  // Members read private repositories with their own connection only; otherwise anyone in a
+  // company could open the repositories the server login reaches.
+  const hostLoginFor = (req: Request) => ({ hostLogin: req.actor.type === "board" && req.actor.isInstanceAdmin === true });
+
   async function sourceOperation<T>(req: Request, companyId: string, operation: (context: SkillSourceContext) => Promise<T>) {
     assertCompanyAccess(req, companyId);
     const actor = getActorInfo(req);
@@ -361,7 +365,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     const result = await operation({
       actor: skillActor(req),
       setup: { userId: setup.refreshUserId, agentId: setup.refreshAgentId, localTrusted: setup.refreshLocalTrusted },
-      read: connectionId => skillSourceGitHubReader(db, companyId, req.actor, connectionId),
+      read: connectionId => skillSourceGitHubReader(db, companyId, req.actor, connectionId, hostLoginFor(req)),
       authorize: (action, resource) => assertCanMutateCompanySkills(req, companyId, action, resource),
       audit: async (tx, sourceId, action, details) => {
         const { publication } = await persistActivity(tx as unknown as Db, { ...actor, companyId, action, entityType: "company_skill_source", entityId: sourceId, details });
@@ -1213,7 +1217,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     if (managed) {
       const skill = await svc.getById(companyId, skillId);
       if (!managed.enabled || managed.entries.find(entry => entry.skillId === skillId)?.selection !== "selected") { res.json({ supported: false, reason: "Source is disconnected. Reconnect it in Skills → Sources.", trackingRef: managed.trackingRef, currentRef: skill?.sourceRef, latestRef: null, hasUpdate: false }); return; }
-      const read = skillSourceGitHubReader(db, companyId, req.actor, managed.connectionId);
+      const read = skillSourceGitHubReader(db, companyId, req.actor, managed.connectionId, hostLoginFor(req));
       const latest = await read(`/repos/${managed.fullName}/commits/${encodeURIComponent(managed.trackingRef)}`) as { sha: string };
       res.json({ supported: true, reason: null, trackingRef: managed.trackingRef, currentRef: skill?.sourceRef, latestRef: latest.sha, hasUpdate: latest.sha !== managed.lastScanCommit });
       return;
@@ -1248,7 +1252,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     const stop = () => { if (!res.writableEnded) controller.abort(); };
     res.once("close", stop);
     try {
-      const read = skillSourceGitHubReader(db, companyId, req.actor, managed.connectionId);
+      const read = skillSourceGitHubReader(db, companyId, req.actor, managed.connectionId, hostLoginFor(req));
       const latest = await read(`/repos/${managed.fullName}/commits/${encodeURIComponent(managed.trackingRef)}`, controller.signal) as { sha: string };
       if (latest.sha.toLowerCase() === currentRef.toLowerCase()) {
         res.json({ supported: true, reason: null, currentRef, latestRef: latest.sha, hasUpdate: false, files: [], truncated: false } satisfies SkillSourceUpdateDiff);
