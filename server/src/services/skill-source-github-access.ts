@@ -6,20 +6,28 @@ import { resolveGitHubOperationCredentials } from './github-operation-credential
 import type { GitHubRead } from './github-skill-source.js';
 import { openGitSkillSnapshot } from './skill-source-git-snapshot.js';
 import { createSkillSourceScanLimiter } from './skill-source-scan-limit.js';
+import { hostGitHubToken, usesHostLogin } from './skill-source-host-login.js';
 
 const limitScans = createSkillSourceScanLimiter();
 
-type Authorization = { connectionId: string | null; grantId?: string | null };
+type Authorization = { connectionId: string | null; grantId?: string | null; hostLogin?: boolean };
 function providerStatus(error: unknown): number | undefined {
   return error instanceof Error && 'details' in error ? (error.details as { status?: number })?.status : undefined;
 }
 
-/** Automatic access considers only this caller's grants, never connection management visibility. */
-export function skillSourceGitHubReader(db: Db, companyId: string, actor: Request['actor'], connectionId: string | null, options: { grantId?: string | null } = {}): GitHubRead {
+/**
+ * Automatic access considers only this caller's grants, never connection management visibility.
+ *
+ * `hostLogin` reads the repositories listed in PAPERCLIP_SKILL_SOURCE_HOST_REPOS with the
+ * GitHub login of the server. Set it only where the caller may see those repositories anyway:
+ * for a source that already exists in the company, or for an instance admin.
+ */
+export function skillSourceGitHubReader(db: Db, companyId: string, actor: Request['actor'], connectionId: string | null, options: { grantId?: string | null; hostLogin?: boolean } = {}): GitHubRead {
   let chosen: Authorization | undefined;
   const access = toolAccessService(db);
   const localTrusted = actor.type === 'board' && actor.source === 'local_implicit';
   const headers = async (authorization: Authorization, force = false): Promise<Record<string, string>> => {
+    if (authorization.hostLogin) return { Authorization: `Bearer ${await hostGitHubToken()}` };
     if (actor.type === 'agent') {
       if (!actor.runId || !actor.agentId || actor.companyId !== companyId) {
         if (connectionId) throw forbidden('Private GitHub skills require an authenticated agent run.');
@@ -53,11 +61,12 @@ export function skillSourceGitHubReader(db: Db, companyId: string, actor: Reques
     if (!connectionId) result.push({ connectionId: null });
     return result;
   };
-  const authorized = async <T>(operation: (values: Record<string, string>, authorization: Authorization) => Promise<T>, signal?: AbortSignal): Promise<T> => {
+  const authorized = async <T>(location: string, operation: (values: Record<string, string>, authorization: Authorization) => Promise<T>, signal?: AbortSignal): Promise<T> => {
     signal?.throwIfAborted();
     let lastError: unknown;
     try {
-      for (const authorization of await candidates()) {
+      const attempts = options.hostLogin && usesHostLogin(location) ? [{ connectionId: null, hostLogin: true }] : await candidates();
+      for (const authorization of attempts) {
         let operationStarted = false;
         try {
           const invoke = async (force = false) => {
@@ -91,10 +100,10 @@ export function skillSourceGitHubReader(db: Db, companyId: string, actor: Reques
   };
   const read = (async (apiPath: string, signal?: AbortSignal) => {
     if (!apiPath.startsWith('/repos/') || apiPath.includes('://') || apiPath.startsWith('//')) throw unprocessable('Invalid GitHub repository request.');
-    return authorized(async authorization => {
+    return authorized(apiPath, async (values, authorization) => {
       const timeout = AbortSignal.timeout(30_000);
       const response = await fetch(`https://api.github.com${apiPath}`, {
-        headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', ...authorization },
+        headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', ...values },
         redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
       if (!response.ok) {
@@ -102,6 +111,7 @@ export function skillSourceGitHubReader(db: Db, companyId: string, actor: Reques
         const missingRef = response.status === 422 && /^\/repos\/[^/]+\/[^/]+\/commits\/[^/]+$/.test(apiPath);
         const message = missingRef ? 'The tracked GitHub branch or revision is unavailable. Use the repository’s default branch or update its configured ref.'
           : limited ? 'GitHub request limit reached. Try again after the limit resets or use another GitHub connection.'
+          : authorization.hostLogin && [401, 403, 404].includes(response.status) ? 'The GitHub login of the server cannot read this repository or branch. Installed skills were kept.'
           : response.status === 404 ? 'Repository, branch, or file is unavailable. Check the URL and GitHub repository access.'
           : [401, 403].includes(response.status) ? 'GitHub denied repository access. Reconnect GitHub or choose an authorized connection.'
           : 'GitHub could not complete the read. Try again.';
@@ -128,11 +138,11 @@ export function skillSourceGitHubReader(db: Db, companyId: string, actor: Reques
     const ownsLease = !scanLease;
     const lease = scanLease ?? limitScans(companyId, callerId);
     try {
-      const snapshot = await authorized(async (values, authorization) => {
+      const snapshot = await authorized(input.repositoryUrl, async (values, authorization) => {
         const header = values.Authorization ?? values.authorization;
         if (header && !/^(Bearer|token)\s+\S+$/i.test(header)) throw unprocessable('Reconnect GitHub to download repositories.');
         const token = header?.replace(/^(Bearer|token)\s+/i, '') ?? '';
-        return openGitSkillSnapshot({ ...input, token, cacheScope: JSON.stringify([companyId, actor.type, actor.type === 'agent' ? actor.agentId : actor.userId, actor.type === 'agent' ? actor.runId : actor.source, authorization.connectionId, authorization.grantId]) }, { ...options, beforeDownload: lease.beforeDownload });
+        return openGitSkillSnapshot({ ...input, token, cacheScope: JSON.stringify([companyId, actor.type, actor.type === 'agent' ? actor.agentId : actor.userId, actor.type === 'agent' ? actor.runId : actor.source, authorization.connectionId, authorization.grantId, ...(authorization.hostLogin ? ['host-login'] : [])]) }, { ...options, beforeDownload: lease.beforeDownload });
       }, options.signal);
       return { ...snapshot, release: async () => { try { await snapshot.release(); } finally { if (ownsLease) lease.release(); } } };
     } catch (error) {

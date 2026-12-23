@@ -2,17 +2,18 @@ import type { Request } from 'express';
 import type { Db } from '@paperclipai/db';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { forbidden } from '../errors.js';
-const mocks = vi.hoisted(() => ({ headers: vi.fn(), connectionIds: vi.fn(), snapshot: vi.fn(), grantIds: vi.fn(), managed: vi.fn() }));
+const mocks = vi.hoisted(() => ({ headers: vi.fn(), connectionIds: vi.fn(), snapshot: vi.fn(), grantIds: vi.fn(), managed: vi.fn(), hostToken: vi.fn() }));
 vi.mock('../services/tool-access.js', () => ({ toolAccessService: () => ({ githubReadHeaders: mocks.headers, githubReadConnectionIds: mocks.connectionIds, githubReadGrantIds: mocks.grantIds }) }));
 vi.mock('../services/github-operation-credentials.js', () => ({ resolveGitHubOperationCredentials: mocks.managed }));
 vi.mock('../services/skill-source-git-snapshot.js', () => ({ openGitSkillSnapshot: mocks.snapshot }));
+vi.mock('../services/skill-source-host-login.js', async original => ({ ...await original<typeof import('../services/skill-source-host-login.js')>(), hostGitHubToken: mocks.hostToken }));
 import { skillSourceGitHubReader } from '../services/skill-source-github-access.js';
 import { scanGitHubSkills } from '../services/github-skill-source.js';
 import { githubFixture } from './helpers/github-skills.js';
 const actor = (values: Record<string, unknown>) => values as Request['actor'];
 const db = {} as Db;
 beforeEach(() => { mocks.grantIds.mockResolvedValue(['grant']); mocks.connectionIds.mockResolvedValue([]); });
-afterEach(() => { vi.unstubAllGlobals(); vi.resetAllMocks(); });
+afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.resetAllMocks(); });
 describe('GitHub source authorization', () => {
   it('identifies a missing tracked branch instead of suggesting another connection', async () => {
     mocks.headers.mockResolvedValue({ Authorization: 'Bearer allowed' });
@@ -199,5 +200,59 @@ describe('GitHub source authorization', () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('sensitive provider text', { status: 503 })));
     const read = skillSourceGitHubReader(db, 'company', actor({ type: 'board' }), null);
     await expect(read('/repos/acme/public')).rejects.toMatchObject({ status: 422, message: 'GitHub could not complete the read. Try again.' });
+  });
+  describe('with the GitHub login of the server', () => {
+    const member = actor({ type: 'board', userId: 'alice', source: 'session' });
+    beforeEach(() => {
+      vi.stubEnv('PAPERCLIP_SKILL_SOURCE_HOST_REPOS', 'acme/internal, acme/shop');
+      mocks.hostToken.mockResolvedValue('host-token');
+      mocks.headers.mockResolvedValue({ Authorization: 'Bearer personal' });
+    });
+    const authorizationOf = (fetch: ReturnType<typeof vi.fn>) => fetch.mock.calls.map(call => new Headers(call[1].headers).get('authorization'));
+
+    it('reads a listed repository although the personal connection has expired', async () => {
+      mocks.grantIds.mockRejectedValue(forbidden('Choose a GitHub connection with an active authorization you can use.'));
+      const fetch = vi.fn().mockResolvedValue(Response.json({ id: 1 })); vi.stubGlobal('fetch', fetch);
+      const read = skillSourceGitHubReader(db, 'company', member, 'expired', { hostLogin: true });
+      expect(await read('/repos/Acme/Internal')).toEqual({ id: 1 });
+      expect(authorizationOf(fetch)).toEqual(['Bearer host-token']);
+      expect(mocks.grantIds).not.toHaveBeenCalled();
+      expect(read.connectionId).toBeNull();
+    });
+    it('keeps every other repository on the connection of the person', async () => {
+      const fetch = vi.fn().mockImplementation(async () => Response.json({ id: 1 })); vi.stubGlobal('fetch', fetch);
+      const read = skillSourceGitHubReader(db, 'company', member, 'connection', { hostLogin: true });
+      await read('/repos/acme/other');
+      await read('/repos/acme/internal/../other');
+      await read('/repos/acme/internal-copy/commits/main');
+      expect(authorizationOf(fetch)).toEqual(['Bearer personal', 'Bearer personal', 'Bearer personal']);
+      expect(mocks.hostToken).not.toHaveBeenCalled();
+    });
+    it('never uses it for a caller that was not cleared for it', async () => {
+      const fetch = vi.fn().mockImplementation(async () => new Response('', { status: 404 })); vi.stubGlobal('fetch', fetch);
+      await expect(skillSourceGitHubReader(db, 'company', member, null)('/repos/acme/internal')).rejects.toThrow('unavailable');
+      await expect(skillSourceGitHubReader(db, 'company', member, null, { hostLogin: false })('/repos/acme/internal')).rejects.toThrow('unavailable');
+      expect(authorizationOf(fetch)).toEqual([null, null]);
+      expect(mocks.hostToken).not.toHaveBeenCalled();
+    });
+    it('names the server login when it is missing or refused, and does not try a person instead', async () => {
+      const fetch = vi.fn().mockImplementation(async () => new Response('sensitive provider text', { status: 404 })); vi.stubGlobal('fetch', fetch);
+      const read = skillSourceGitHubReader(db, 'company', member, 'connection', { hostLogin: true });
+      await expect(read('/repos/acme/shop')).rejects.toThrow('The GitHub login of the server cannot read this repository');
+      mocks.hostToken.mockRejectedValue(forbidden('The GitHub login of the server is unavailable.'));
+      await expect(read('/repos/acme/shop')).rejects.toThrow('login of the server is unavailable');
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(mocks.headers).not.toHaveBeenCalled();
+    });
+    it('downloads with the server login and keeps that download apart from personal ones', async () => {
+      mocks.snapshot.mockImplementation(async () => ({ commitSha: 'a'.repeat(40), release: async () => {} }));
+      const input = { repositoryUrl: 'https://github.com/acme/internal', ref: 'main' };
+      for (const hostLogin of [true, false]) {
+        const snapshot = await skillSourceGitHubReader(db, 'company', member, 'connection', { hostLogin }).openSnapshot(input);
+        await snapshot.release();
+      }
+      expect(mocks.snapshot.mock.calls.map(call => call[0].token)).toEqual(['host-token', 'personal']);
+      expect(mocks.snapshot.mock.calls[0]![0].cacheScope).not.toBe(mocks.snapshot.mock.calls[1]![0].cacheScope);
+    });
   });
 });

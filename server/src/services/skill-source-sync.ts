@@ -17,7 +17,7 @@ import { scanGitHubSkillsWithPackageFallback } from './github-skill-source.js';
 import { companySkillPolicyService } from './company-skill-policy.js';
 import { persistActivity, publishActivity } from './activity-log.js';
 import type { ActivityPublication } from './activity-log.js';
-import { currentSkillActor, skillAccessService } from './skill-access.js';
+import { currentSkillActor, skillAccessService, withoutSkillActor } from './skill-access.js';
 import { enqueueProjectSkillSource, projectSkillRepository, projectSkillSetupIdentity } from './project-skill-source-bindings.js';
 import { conflict, forbidden, notFound } from '../errors.js';
 import { loadConfig } from '../config.js';
@@ -104,7 +104,9 @@ function setupActor(setup: Setup): AuthorizationActor {
     onBehalfOfUserId: setup.refreshUserId === 'local-board' ? null : setup.refreshUserId, source: 'agent_key' }
     : { type: 'board', userId: setup.refreshUserId, source: setup.refreshLocalTrusted ? 'local_implicit' : 'session', companyIds: [setup.companyId] };
 }
-export async function skillSourceSetupContext(db: Db, setup: Setup): Promise<SkillSourceContext> {
+/** `hostLogin` only for a source that already exists: a project binding keeps no record of how its
+ * setup person was authenticated, so it must not reach the repositories of the server login. */
+export async function skillSourceSetupContext(db: Db, setup: Setup, reading: { hostLogin?: boolean } = {}): Promise<SkillSourceContext> {
   if (!setup.refreshUserId && !setup.refreshLocalTrusted) throw forbidden('Choose a GitHub connection to enable automatic updates.');
   if (!setup.refreshLocalTrusted) {
     const [member] = await db.select({ id: companyMemberships.id }).from(companyMemberships)
@@ -132,7 +134,7 @@ export async function skillSourceSetupContext(db: Db, setup: Setup): Promise<Ski
     read: connectionId => {
       const key = connectionId ?? '';
       for (const reader of readers.values()) if (reader.connectionId && reader.connectionId === connectionId) return reader;
-      if (!readers.has(key)) readers.set(key, skillSourceGitHubReader(db, setup.companyId, readerActor as Parameters<typeof skillSourceGitHubReader>[2], connectionId, { grantId: setup.refreshGrantId }));
+      if (!readers.has(key)) readers.set(key, skillSourceGitHubReader(db, setup.companyId, readerActor as Parameters<typeof skillSourceGitHubReader>[2], connectionId, { grantId: setup.refreshGrantId, hostLogin: reading.hostLogin }));
       return readers.get(key)!;
     },
     authorize: async (action, resource) => {
@@ -153,7 +155,7 @@ export async function skillSourceSetupContext(db: Db, setup: Setup): Promise<Ski
 }
 
 export function skillSourceSyncService(db: Db, options: { context?: (setup: Setup) => Promise<SkillSourceContext> } = {}) {
-  const contextFor = options.context ?? (setup => skillSourceSetupContext(db, setup));
+  const contextFor = options.context ?? ((setup: Setup, reading?: { hostLogin?: boolean }) => skillSourceSetupContext(db, setup, reading));
   const sources = skillSourceService(db);
   let running: Promise<{ imported: number; checked: number }> | null = null;
   const shutdown = new AbortController();
@@ -273,7 +275,7 @@ export function skillSourceSyncService(db: Db, options: { context?: (setup: Setu
       if (shutdown.signal.aborted) break;
       const source = await recoverSetup(entry);
       try {
-        const context = await contextFor(source);
+        const context = await contextFor(source, { hostLogin: true });
         if (!options.context) {
           try { await skillAccessService(db, setupActor(source)).assertSource(source.companyId, source.id); }
           catch (error) {
@@ -305,7 +307,7 @@ export function skillSourceSyncService(db: Db, options: { context?: (setup: Setu
     if (!source) throw notFound('Skill source not found');
     await initiator.authorize('skills.update', { sourceType: 'git', sourceLocator: source.repositoryUrl });
     if (!source.refreshUserId && !source.refreshLocalTrusted) return sources.refresh(companyId, sourceId, initiator);
-    const setup = await contextFor(source);
+    const setup = await contextFor(source, { hostLogin: true });
     if (!options.context) {
       try { await skillAccessService(db, setupActor(source)).assertSource(companyId, sourceId); }
       catch (error) {
@@ -324,7 +326,7 @@ export function skillSourceSyncService(db: Db, options: { context?: (setup: Setu
     if (running) return running;
     revision++;
     requested++;
-    running = sweep(now).finally(() => {
+    running = withoutSkillActor(() => sweep(now)).finally(() => {
       running = null; revision++;
       if (!reconciling) requestReconciliation?.();
     });

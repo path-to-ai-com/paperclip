@@ -19,7 +19,7 @@ export async function skillPackageRecoveryReader(db: Db, companyId: string, reci
   }
   // Deferred import avoids making the package store own source synchronization.
   const { skillSourceSetupContext } = await import("./skill-source-sync.js");
-  const context = await skillSourceSetupContext(db, source);
+  const context = await skillSourceSetupContext(db, source, { hostLogin: true });
   await context.authorize("skills.update", { sourceType: "git", sourceLocator: recipe.repositoryUrl });
   return context.read(source.connectionId);
 }

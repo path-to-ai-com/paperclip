@@ -6,6 +6,7 @@ import { adoptProjectSkillRepository, projectSkillRepositories, skillSourceSyncS
 import { skillAccessRequestContext, skillAccessService } from "../services/skill-access.js";
 import { skillSourceService, type SkillSourceContext } from "../services/skill-sources.js";
 import { skillSourceGitHubReader } from "../services/skill-source-github-access.js";
+import { mayUseHostLogin, usesHostLogin } from "../services/skill-source-host-login.js";
 import { diffGitHubSkillUpdate } from "../services/skill-update-diff.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { skillSourceCreateSchema, skillSourceDiscoverySchema, skillSourcePreviewSchema, skillSourceSelectionSchema, skillSourceSettingsSchema, skillSourceBranchesQuerySchema, projectSkillSourceAdoptSchema, skillSourceDisconnectSchema } from "@paperclipai/shared";
@@ -361,7 +362,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     const result = await operation({
       actor: skillActor(req),
       setup: { userId: setup.refreshUserId, agentId: setup.refreshAgentId, localTrusted: setup.refreshLocalTrusted },
-      read: connectionId => skillSourceGitHubReader(db, companyId, req.actor, connectionId),
+      read: connectionId => skillSourceGitHubReader(db, companyId, req.actor, connectionId, { hostLogin: mayUseHostLogin(req.actor) }),
       authorize: (action, resource) => assertCanMutateCompanySkills(req, companyId, action, resource),
       audit: async (tx, sourceId, action, details) => {
         const { publication } = await persistActivity(tx as unknown as Db, { ...actor, companyId, action, entityType: "company_skill_source", entityId: sourceId, details });
@@ -1213,7 +1214,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     if (managed) {
       const skill = await svc.getById(companyId, skillId);
       if (!managed.enabled || managed.entries.find(entry => entry.skillId === skillId)?.selection !== "selected") { res.json({ supported: false, reason: "Source is disconnected. Reconnect it in Skills → Sources.", trackingRef: managed.trackingRef, currentRef: skill?.sourceRef, latestRef: null, hasUpdate: false }); return; }
-      const read = skillSourceGitHubReader(db, companyId, req.actor, managed.connectionId);
+      const read = skillSourceGitHubReader(db, companyId, req.actor, managed.connectionId, { hostLogin: mayUseHostLogin(req.actor) });
       const latest = await read(`/repos/${managed.fullName}/commits/${encodeURIComponent(managed.trackingRef)}`) as { sha: string };
       res.json({ supported: true, reason: null, trackingRef: managed.trackingRef, currentRef: skill?.sourceRef, latestRef: latest.sha, hasUpdate: latest.sha !== managed.lastScanCommit });
       return;
@@ -1248,7 +1249,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     const stop = () => { if (!res.writableEnded) controller.abort(); };
     res.once("close", stop);
     try {
-      const read = skillSourceGitHubReader(db, companyId, req.actor, managed.connectionId);
+      const read = skillSourceGitHubReader(db, companyId, req.actor, managed.connectionId, { hostLogin: mayUseHostLogin(req.actor) });
       const latest = await read(`/repos/${managed.fullName}/commits/${encodeURIComponent(managed.trackingRef)}`, controller.signal) as { sha: string };
       if (latest.sha.toLowerCase() === currentRef.toLowerCase()) {
         res.json({ supported: true, reason: null, currentRef, latestRef: latest.sha, hasUpdate: false, files: [], truncated: false } satisfies SkillSourceUpdateDiff);
@@ -1818,7 +1819,9 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
       const managed = await sourceSvc.sourceForSkill(companyId, skillId);
       if (managed) {
         if (managed.entries.find(entry => entry.skillId === skillId)?.selection !== "selected") throw conflict("This skill is no longer selected. Manage its source to resume syncing.");
-        const result = await sourceOperation(req, companyId, context => sourceSvc.refresh(companyId, managed.id, context));
+        // With the server login this is a refresh of the source, open to members without a connection.
+        const result = await sourceOperation(req, companyId, context => usesHostLogin(managed.repositoryUrl)
+          ? sourceSync.refreshSource(companyId, managed.id, context) : sourceSvc.refresh(companyId, managed.id, context));
         const entry = result.source.entries.find(entry => entry.skillId === skillId);
         if (entry?.error || !entry?.present) throw conflict(entry?.error ?? "This skill was removed from its source. Its installed copy was kept.");
         res.json(await svc.getById(companyId, skillId));

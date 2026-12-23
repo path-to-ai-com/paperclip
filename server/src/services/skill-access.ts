@@ -13,6 +13,10 @@ export const currentSkillActor = () => actors.getStore();
 export function withSkillActor<T>(actor: AuthorizationActor, operation: () => T): T {
   return actors.run(actor, operation);
 }
+/** Work that a request only happens to trigger must not inherit the identity of that request. */
+export function withoutSkillActor<T>(operation: () => T): T {
+  return actors.exit(operation);
+}
 export const skillAccessRequestContext: RequestHandler = (req, _res, next) => withSkillActor(req.actor, next);
 
 export function skillAccessService(db: Db, actor = currentSkillActor()) {
