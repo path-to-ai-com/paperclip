@@ -1,5 +1,5 @@
-import { and, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
-import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { and, desc, eq, gte, inArray, isNull, ne, sql } from "drizzle-orm";
+import { activityLog, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { issueService } from "./issues.js";
 
@@ -7,7 +7,9 @@ import { issueService } from "./issues.js";
 // Laufbeginn holt es dafür aus der Prüfung (shouldAutoCheckoutIssueForWake). Legt
 // der Agent bis zum Laufende keinen Status fest, etwa weil er nur nachgesehen hat,
 // ob eine Antwort da ist, geht das Ticket dorthin zurück. Prüft es dort niemand mehr,
-// fragt Paperclip den Agent wie sonst (issue_review_path_lost).
+// fragt Paperclip den Agent wie sonst (issue_review_path_lost). Ausnahme: Hat jemand
+// das Ticket seitdem ausdrücklich auf in_progress gesetzt und ist eine Wiedervorlage
+// geplant, wartet es auf die Marke oder einen Termin und bleibt „Monitoring“.
 export const CHECKED_OUT_FROM_REVIEW_KEY = "paperclipCheckedOutFromReview";
 
 const FINISHED_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];
@@ -61,6 +63,8 @@ export async function returnIssueToReviewAfterRun(
   const { issue: { id: issueId, companyId }, run } = candidate;
 
   const [origin] = await db.select({
+    since: sql<Date>`coalesce(${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt})`
+      .mapWith(heartbeatRuns.createdAt),
     fromReview: sql<boolean>`(${heartbeatRuns.contextSnapshot}->>${CHECKED_OUT_FROM_REVIEW_KEY}::text) = 'true'`,
   }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId),
@@ -75,6 +79,14 @@ export async function returnIssueToReviewAfterRun(
   )).limit(1);
   if (successor) return false;
 
+  // Auch ohne Statuswechsel protokolliert: Der Lauf fand in_progress schon vor.
+  const [placed] = await db.select({ id: activityLog.id }).from(activityLog).where(and(
+    eq(activityLog.companyId, companyId), eq(activityLog.entityType, "issue"),
+    eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.updated"),
+    gte(activityLog.createdAt, origin.since),
+    sql`${activityLog.details}->>'status' = 'in_progress'`,
+  )).limit(1);
+
   const publications: ActivityPublication[] = [];
   const returned = await db.transaction(async (tx) => {
     const [held] = await tx.select({ issue: issues })
@@ -84,15 +96,18 @@ export async function returnIssueToReviewAfterRun(
     const { issue } = held;
 
     const service = issueService(tx as unknown as Db);
-    if (run.status !== "succeeded") {
+    const monitoring = Boolean(placed && issue.monitorNextCheckAt);
+    if (monitoring || run.status !== "succeeded") {
       // Abgebrochene Arbeit wird aus in_progress nachgeholt. Zurück in die Prüfung
       // geht sie nur, wenn dort noch etwas wartet (Karte, Freigabe, Wiedervorlage).
+      // Ein Ticket in Monitoring geht nur zurück, wenn dort ein Mensch gefragt ist.
       // Die Zeile wird mitgegeben: gespeichert steht das Ticket noch auf in_progress.
       const asReview = { ...issue, status: "in_review", externalConversationState: null };
       const attention = await service.listReviewAttention(
         issue.companyId, [asReview], tx, { preloaded: { reviewIssues: [asReview] } },
       );
-      if (!attention.get(issue.id)?.paths.some((path) => !WORK_PATHS.has(path.kind))) return false;
+      if (!attention.get(issue.id)?.paths.some((path) =>
+        !WORK_PATHS.has(path.kind) && !(monitoring && path.kind === "monitor"))) return false;
     }
 
     const updated = await service.update(issue.id, { status: "in_review" }, tx, publications);

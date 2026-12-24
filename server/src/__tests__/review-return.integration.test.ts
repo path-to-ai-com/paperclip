@@ -86,6 +86,53 @@ describe("returnIssueToReviewAfterRun", () => {
     expect(await f.status()).toBe("in_review");
   });
 
+  // Wie die Route nach einem PATCH mit status in_progress, auch wenn er nichts ändert.
+  async function placeInProgress(f: Awaited<ReturnType<typeof finishedRun>>, createdAt = new Date(), monitor = true) {
+    await db.insert(activityLog).values({ companyId: f.companyId, actorType: "agent", actorId: f.agentId,
+      action: "issue.updated", entityType: "issue", entityId: f.issueId, details: { status: "in_progress" }, createdAt });
+    if (monitor) {
+      await db.update(issues).set({ monitorNextCheckAt: new Date(Date.now() + 86_400_000) }).where(eq(issues.id, f.issueId));
+    }
+  }
+
+  it.each(["succeeded", "failed"])("keeps monitoring that was set during a %s run", async status => {
+    const f = await finishedRun({ waiting: false, run: { status } });
+    await placeInProgress(f);
+    expect(await returnIssueToReviewAfterRun(db, f.run)).toBe(false);
+    expect(await f.status()).toBe("in_progress");
+  });
+
+  it("keeps monitoring after a later run that only looked again", async () => {
+    const f = await finishedRun({ waiting: false });
+    await placeInProgress(f);
+    const [next] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
+      status: "succeeded", contextSnapshot: { issueId: f.issueId } }).returning();
+    await db.update(issues).set({ executionRunId: next!.id, checkoutRunId: next!.id }).where(eq(issues.id, f.issueId));
+    expect(await returnIssueToReviewAfterRun(db, next!)).toBe(false);
+    expect(await f.status()).toBe("in_progress");
+  });
+
+  it("returns it to review while a card is open, even with a monitor", async () => {
+    const f = await finishedRun();
+    await placeInProgress(f);
+    expect(await returnIssueToReviewAfterRun(db, f.run)).toBe(true);
+    expect(await f.status()).toBe("in_review");
+  });
+
+  it("returns it when in_progress was set without a monitor", async () => {
+    const f = await finishedRun({ waiting: false });
+    await placeInProgress(f, new Date(), false);
+    expect(await returnIssueToReviewAfterRun(db, f.run)).toBe(true);
+    expect(await f.status()).toBe("in_review");
+  });
+
+  it("returns it when in_progress was set before it went to review", async () => {
+    const f = await finishedRun({ waiting: false });
+    await placeInProgress(f, new Date(Date.now() - 3_600_000));
+    expect(await returnIssueToReviewAfterRun(db, f.run)).toBe(true);
+    expect(await f.status()).toBe("in_review");
+  });
+
   it.each(["done", "blocked", "todo", "in_review"] as const)("keeps the status %s set during the run", async status => {
     const f = await finishedRun();
     await db.update(issues).set({ status }).where(eq(issues.id, f.issueId));
