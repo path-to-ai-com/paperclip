@@ -8,6 +8,7 @@ import { and, eq } from "drizzle-orm";
 
 import type { AdapterExecutionResult } from "@paperclipai/adapter-utils";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
+import { stripServerOnlyEnv } from "@paperclipai/adapter-utils/server-only-env";
 import type { Db } from "@paperclipai/db";
 import { agentSessionGoalActions, agentTaskSessions } from "@paperclipai/db";
 
@@ -503,11 +504,11 @@ export async function executeNativeCodexRunner(input: {
   }), {
     cwd: input.cwd,
     detached: process.platform !== "win32",
-    env: {
+    env: stripServerOnlyEnv({
       ...process.env,
       ...input.environment,
       PAPERCLIP_RUNNER_BOOTSTRAP_TICKET: prepared.bootstrapTicket,
-    },
+    }),
     stdio: ["ignore", "pipe", "pipe"],
   });
   const exit = waitForExit(child);

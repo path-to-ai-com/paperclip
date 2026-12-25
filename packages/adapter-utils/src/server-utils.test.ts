@@ -5,7 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { SERVER_ONLY_ENV_KEYS } from "./server-only-env.js";
 import { CONNECTION_INTENT_AGENT_GUIDANCE } from "@paperclipai/shared";
 import {
   commandPathCandidates,
@@ -880,6 +881,35 @@ describe("runChildProcess", () => {
           process.env[key] = originalValues[key];
         }
       }
+    }
+  });
+
+  it("keeps the server's own credentials out of the child, inherited or passed on by an adapter", async () => {
+    for (const key of SERVER_ONLY_ENV_KEYS) vi.stubEnv(key, `server-${key}`);
+    try {
+      const childEnv = async (env: Record<string, string>) => {
+        const result = await runChildProcess(
+          randomUUID(),
+          process.execPath,
+          ["-e", "process.stdout.write(JSON.stringify(process.env))"],
+          { cwd: process.cwd(), env, timeoutSec: 5, graceSec: 1, onLog: async () => {} },
+        );
+        expect(result.exitCode).toBe(0);
+        return JSON.parse(result.stdout) as Record<string, string | undefined>;
+      };
+
+      const inherited = await childEnv({ AGENT_SETTING: "kept" });
+      const passedOn = await childEnv({ ...process.env } as Record<string, string>);
+      for (const key of SERVER_ONLY_ENV_KEYS) {
+        expect(inherited[key]).toBeUndefined();
+        expect(passedOn[key]).toBeUndefined();
+      }
+      expect(inherited.AGENT_SETTING).toBe("kept");
+
+      const configured = await childEnv({ DATABASE_URL: "postgres://agent@project/db" });
+      expect(configured.DATABASE_URL).toBe("postgres://agent@project/db");
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 
