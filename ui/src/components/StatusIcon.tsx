@@ -89,26 +89,32 @@ export function StatusIcon({ status, displayStatus: presentationStatus, external
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>{trigger}</PopoverTrigger>
       <PopoverContent className="w-40 p-1" align="start">
-        {allStatuses.map((s) => (
-          <Button
-            key={s}
-            variant="ghost"
-            size="sm"
-            className={cn("w-full justify-start gap-2 text-xs", s === status && "bg-accent")}
-            onClick={() => {
-              onChange(s);
-              setOpen(false);
-            }}
-          >
-            {/* The current row is the task's state: draw it exactly like the trigger. */}
-            <StatusIcon
-              {...(s === status ? presentation : { status: s })}
-              size="lg"
-              className={s === "in_progress" && s !== status ? "motion-safe:animate-none" : undefined}
-            />
-            {taskStatusLabel(s)}
-          </Button>
-        ))}
+        {allStatuses.map((s) => {
+          const isCurrent = s === status;
+          // Monitoring is a read-only projection of in_progress, so the current
+          // row carries its name and picking it changes nothing.
+          const isMonitoring = isCurrent && glyphStatus === "monitoring";
+          return (
+            <Button
+              key={s}
+              variant="ghost"
+              size="sm"
+              className={cn("w-full justify-start gap-2 text-xs", isCurrent && "bg-accent")}
+              onClick={() => {
+                if (!isMonitoring) onChange(s);
+                setOpen(false);
+              }}
+            >
+              {/* The current row is the task's state: draw it exactly like the trigger. */}
+              <StatusIcon
+                {...(isCurrent ? presentation : { status: s })}
+                size="lg"
+                className={s === "in_progress" && !isCurrent ? "motion-safe:animate-none" : undefined}
+              />
+              {isMonitoring ? label : taskStatusLabel(s)}
+            </Button>
+          );
+        })}
       </PopoverContent>
     </Popover>
   );
