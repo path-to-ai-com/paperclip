@@ -1,3 +1,4 @@
+import { serverEnvSecretValues } from "@paperclipai/adapter-utils/server-only-env";
 import { supportsPaperclipRunnerPreconfiguredHome } from "../native-runtime/provider-profile.js";
 import { agentHarnessType } from "@paperclipai/shared";
 import { observabilitySecretValues } from "@paperclipai/adapter-utils/agent-observability";
@@ -166,6 +167,8 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   const observabilitySnapshot: ResolvedAgentObservability = await agentObservabilityService(db).resolve(agent.companyId, { runId: run.id, agentId: agent.id, responsibleUserId, issueId, unavailableReason: unsupportedObservability })
     .catch(() => unavailableAgentObservability(agent.companyId, "configuration_invalid"));
   const identityRedactor = createAgentIdentityRedactor();
+  // Geerbte Schlüssel des Servers stehen in keiner Bindung des Agents.
+  identityRedactor.addSecretValues(serverEnvSecretValues());
   const earlyObservability = unsupportedObservability === undefined && observabilityKind(initialHarness)
     ? agentObservabilityLaunch(observabilitySnapshot, { kind: observabilityKind(initialHarness)!, companyId: agent.companyId, agentId: agent.id }) : undefined;
   identityRedactor.values.push(...observabilitySecretValues(earlyObservability));
