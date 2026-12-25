@@ -251,6 +251,44 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     expect(f.wakeups).toEqual([]);
   });
 
+  // The dispatch transaction must not hold a lock that the separate transaction creating the task waits for.
+  // Postgres cannot detect that wait as a deadlock, so a regression would hang the scheduler.
+  it.each([
+    { name: "agent-edited routine on schedule", editedByAgent: true, source: "schedule" },
+    { name: "person-edited routine on schedule", editedByAgent: false, source: "schedule" },
+    { name: "agent-started routine", editedByAgent: true, source: "manual" },
+  ] as const)("creates the task below a parent task without blocking itself: $name", async ({ editedByAgent, source }) => {
+    const f = await seedFixture();
+    const [parent] = await db.insert(issues).values({ companyId: f.companyId, title: "Parent task", status: "blocked",
+      assigneeAgentId: f.agentId }).returning();
+    const actor = editedByAgent ? { agentId: f.agentId } : { userId: randomUUID() };
+    await f.svc.update(f.routine.id, { parentIssueId: parent.id }, actor);
+    const { trigger } = await f.svc.createTrigger(f.routine.id,
+      { kind: "schedule", enabled: true, cronExpression: "0 0 * * *", timezone: "UTC" }, actor);
+
+    const dispatch = source === "schedule"
+      ? f.svc.tickScheduledTriggers(trigger.nextRunAt!)
+      : f.svc.runRoutine(f.routine.id, { source: "manual" }, { agentId: f.agentId });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const outcome = await Promise.race([
+      dispatch.then(() => "finished" as const),
+      new Promise<"blocked">((resolve) => { timer = setTimeout(() => resolve("blocked"), 5_000); }),
+    ]);
+    clearTimeout(timer);
+    if (outcome === "blocked") {
+      // Release the waiting insert so that the clean-up after this test can run.
+      await db.execute(sql`select pg_cancel_backend(pid) from pg_stat_activity
+        where datname = current_database() and wait_event_type = 'Lock'`);
+      await dispatch.catch(() => undefined);
+    }
+
+    expect(outcome).toBe("finished");
+    const [run] = await db.select().from(routineRuns).where(eq(routineRuns.routineId, f.routine.id));
+    expect(run?.status).toBe("issue_created");
+    const [created] = await db.select({ parentId: issues.parentId }).from(issues).where(eq(issues.id, run!.linkedIssueId!));
+    expect(created?.parentId).toBe(parent.id);
+  }, 20_000);
+
   it("lets only a person choose an unauthenticated public webhook trigger", async () => {
     const f = await seedFixture();
     const webhook = { kind: "webhook", enabled: true, replayWindowSec: 300 } as const;
