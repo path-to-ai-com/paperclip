@@ -440,7 +440,8 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
       const bareCredentialChallenge =
         !authenticate.trim() &&
         connection.authKind === "none" &&
-        connection.credentialSecretRefs.length === 0 &&
+        // An OAuth client secret is never sent to the MCP server itself.
+        connection.credentialSecretRefs.every((ref) => ref.configPath === "oauth.client_secret") &&
         Object.keys(headers).length === 0 &&
         !urlCarriesCredential(sentUrl);
       if (response.status === 401 && usesClientCredentials(connection)) {

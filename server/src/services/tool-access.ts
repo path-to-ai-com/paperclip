@@ -54,6 +54,7 @@ import { createOAuthRefreshLeases } from "./tool-access/oauth/refresh-leases.js"
 import { createLegacyOAuthRefresh } from "./tool-access/oauth/connection-refresh.js";
 import { createClientCredentialsService } from "./tool-access/oauth/client-credentials-service.js";
 import { createOAuthGrantRefresh } from "./tool-access/oauth/grant-refresh.js";
+import { createUnchangedSignInCheck, oauthClientForReconnect } from "./tool-access/oauth/reconnect.js";
 import { createGitHubGrantContinuity } from "./tool-access/github-grant-continuity.js";
 import { createToolRuntimeHealth } from "./tool-access/runtime/health.js";
 import { createToolRuntimeSlots } from "./tool-access/runtime/slots.js";
@@ -758,6 +759,7 @@ export function toolAccessService(
     discoverOAuthEndpoints,
     remoteHttpEndpointLookup: options.remoteHttpEndpointLookup,
   });
+  const unchangedSignInEndpoints = createUnchangedSignInCheck({ assertRemoteEndpointAllowed, requestRemoteHttpEndpoint, discoverOAuthEndpoints });
   const { requestOAuthClientRegistration, exchangeOAuthToken } = createOAuthClientProtocol({
     fetchRemoteHttpUrl, assertOAuthEndpointUrl,
   });
@@ -2541,6 +2543,48 @@ export function toolAccessService(
     )
       ? "platform_shared"
       : "customer";
+    // Setting a pasted address up again is not a new server: it keeps the header
+    // policy the operator saved and the OAuth client it is registered with.
+    const requestedEndpoint = galleryEntry ? null : linkEndpoint(input.link);
+    const sameEndpointConnection = requestedEndpoint && requestedEndpoint === linkEndpoint(retainedConfig.url)
+      ? retainedConnection
+      : undefined;
+    const retainedHeaderPolicy = retainedConfig.headerPolicy ?? asRecord(sameEndpointConnection?.transportConfig).headerPolicy;
+    if (sameEndpointConnection && retainedHeaderPolicy) config.headerPolicy = retainedHeaderPolicy;
+    const retainedOAuthClient = sameEndpointConnection
+      ? oauthClientForReconnect(sameEndpointConnection, input, retainedPersonalIdentity?.grant?.credentialSecretRefs ?? [], now())
+      : null;
+    if (retainedOAuthClient) config.oauth = retainedOAuthClient.settings;
+    if (
+      retainedOAuthClient && existingApplication && input.reconnectConnectionId && !remoteUrlCredential?.secretUrl
+      && sameEndpointConnection?.status === "active" && sameEndpointConnection.enabled
+    ) {
+      // A working connection stays in use until the new sign-in succeeds, so
+      // closing or declining the provider's page costs nothing. The callback
+      // replaces its credentials; until then there is nothing to change here.
+      const endpoints = await unchangedSignInEndpoints(sameEndpointConnection);
+      if (endpoints) {
+        let connection = sameEndpointConnection;
+        if (input.agentInstructions !== undefined) {
+          const [updated] = await db.update(toolConnections)
+            .set({ agentInstructions: input.agentInstructions, updatedAt: now() })
+            .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, companyId)))
+            .returning();
+          if (!updated) throw notFound("Tool connection not found");
+          emitConnectionUpdated(updated, connection, "gallery");
+          connection = updated;
+        }
+        return {
+          connectionId: connection.id,
+          application: toApplication(existingApplication),
+          connection: toConnection(connection),
+          catalog: [],
+          actions: { readOnly: [], canMakeChanges: [] },
+          suggestedDefaults: { access: "all_agents", askFirstRiskLevels: [] },
+          auth: { kind: "oauth", startUrl: null, issuer: endpoints.issuer ?? null, resource: endpoints.resource ?? null },
+        };
+      }
+    }
     let applicationRow: typeof toolApplications.$inferSelect | null = null;
     let connectionRow: typeof toolConnections.$inferSelect | null = null;
     let revivedConnectionPrevious: typeof toolConnections.$inferSelect | null =
@@ -2756,8 +2800,12 @@ export function toolAccessService(
       // row carries the header shape only, and the secret refs go to the user
       // grant below. `ensureDefaultOrganizationGrant` copies this list, so
       // leaving it empty is what keeps the secret off an organization grant.
-      const connectionCredentialSecretRefs =
-        personalIdentityUserId || dedicatedAgentId ? [] : credentialSecretRefs;
+      // A registered client's secret authenticates the client, not a person, so
+      // it stays on the row for every identity.
+      const connectionCredentialSecretRefs = [
+        ...(personalIdentityUserId || dedicatedAgentId ? [] : credentialSecretRefs),
+        ...(retainedOAuthClient?.connectionSecretRef ? [retainedOAuthClient.connectionSecretRef] : []),
+      ];
       if (revivedConnectionPrevious) {
         forgetMcpHttpSessions(revivedConnectionPrevious.id);
         [connectionRow] = await writeToolConnectionHealthChange(db, revivedConnectionPrevious, tx => tx

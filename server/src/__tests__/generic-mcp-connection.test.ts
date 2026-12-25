@@ -134,8 +134,12 @@ type FixtureOptions = {
   registrationFailure?: { status: number; body: Record<string, unknown> };
   /** Extra provider-owned callbacks returned alongside the requested callback. */
   registrationExtraRedirectUris?: string[];
+  /** Issue a confidential client: registration returns this secret. */
+  registrationClientSecret?: string;
   /** Serve the MCP endpoint at this address instead of `MCP_URL`. */
   mcpUrl?: string;
+  /** Advertise this authorization server instead of `ISSUER`. */
+  issuer?: string;
   /** Optional RFC 9728 protected-resource display name. */
   resourceName?: string;
   /** Return 401 with no OAuth metadata (plain API-key server) and untrusted body prose. */
@@ -203,14 +207,15 @@ function installMcpOAuthFixture(options: FixtureOptions = {}) {
   const tools = options.tools ?? FIXTURE_TOOLS;
   const scopes = options.scopes ?? (options.notebookAccount ? ["notebook:read", "notebook:write", "notebook:share", "notebook:delete"] : null);
   const mcpUrl = options.mcpUrl ?? MCP_URL;
+  const issuer = options.issuer ?? ISSUER;
   const resourceMetadataUrl = `${MCP_ORIGIN}/.well-known/oauth-protected-resource${new URL(mcpUrl).pathname}`;
 
   const authorizationServerMetadata = () => ({
-    issuer: ISSUER,
-    authorization_endpoint: options.authorizationEndpoint ?? `${ISSUER}/authorize`,
-    token_endpoint: options.tokenEndpoint ?? `${ISSUER}/token`,
+    issuer,
+    authorization_endpoint: options.authorizationEndpoint ?? `${issuer}/authorize`,
+    token_endpoint: options.tokenEndpoint ?? `${issuer}/token`,
     ...(options.notebookAccount ? { revocation_endpoint: `${MCP_ORIGIN}/oauth/revoke` } : {}),
-    ...(options.dcr === false ? {} : { registration_endpoint: `${ISSUER}/register` }),
+    ...(options.dcr === false ? {} : { registration_endpoint: `${issuer}/register` }),
     ...(options.cimd ? { client_id_metadata_document_supported: true } : {}),
     ...(options.issParameterSupported ? { authorization_response_iss_parameter_supported: true } : {}),
     code_challenge_methods_supported: ["S256"],
@@ -286,7 +291,7 @@ function installMcpOAuthFixture(options: FixtureOptions = {}) {
       if (options.noOAuthMetadata) return jsonResponse({ error: "not_found" }, 404);
       return jsonResponse({
         resource: mcpUrl,
-        authorization_servers: [ISSUER],
+        authorization_servers: [issuer],
         ...(options.resourceName ? { resource_name: options.resourceName } : {}),
       });
     }
@@ -294,12 +299,12 @@ function installMcpOAuthFixture(options: FixtureOptions = {}) {
     // RFC 8414 inserts the well-known segment before the issuer path; OIDC
     // Discovery appends it. The fixture serves whichever style the test asked
     // for so both discovery orders are covered.
-    const rfc8414Url = `${MCP_ORIGIN}/.well-known/oauth-authorization-server/tenant/acme`;
-    const oidcSuffixUrl = `${ISSUER}/.well-known/oauth-authorization-server`;
+    const rfc8414Url = `${MCP_ORIGIN}/.well-known/oauth-authorization-server${new URL(issuer).pathname}`;
+    const oidcSuffixUrl = `${issuer}/.well-known/oauth-authorization-server`;
     const servedMetadataUrl = options.wellKnownStyle === "oidc-suffix" ? oidcSuffixUrl : rfc8414Url;
     if (href === servedMetadataUrl) return jsonResponse(authorizationServerMetadata());
 
-    if (href === `${ISSUER}/register` && method === "POST") {
+    if (href === `${issuer}/register` && method === "POST") {
       if (options.registrationFailure) {
         return jsonResponse(options.registrationFailure.body, options.registrationFailure.status);
       }
@@ -307,6 +312,7 @@ function installMcpOAuthFixture(options: FixtureOptions = {}) {
       const requested = parsedBody as Record<string, unknown>;
       return jsonResponse({
         client_id: "fixture-dcr-client",
+        ...(options.registrationClientSecret ? { client_secret: options.registrationClientSecret } : {}),
         // A conforming server echoes back what it registered, and Paperclip
         // requires its own callback even when the provider adds a routing URI.
         redirect_uris: [
@@ -320,7 +326,7 @@ function installMcpOAuthFixture(options: FixtureOptions = {}) {
       });
     }
 
-    if (href === `${ISSUER}/token` && method === "POST") {
+    if (href === `${issuer}/token` && method === "POST") {
       if (options.tokenFailure) return jsonResponse(options.tokenFailure.body, options.tokenFailure.status);
       const body = parsedBody as URLSearchParams;
       const grantType = body.get("grant_type");
@@ -3228,6 +3234,164 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
       redirectUri: REDIRECT_URI,
       actor: { actorType: "user", actorId: "board-user" },
     })).resolves.toMatchObject({ connectionId: connected.connectionId });
+  });
+
+  describe("reconnecting a custom server at the same address", () => {
+    const actor = { actorType: "user" as const, actorId: "board-user" };
+    const headerPolicy = { metadata: { forward: ["company_id", "issue_id", "agent_id"] } };
+    const reconnect = (service: ReturnType<typeof toolAccessService>, companyId: string, connectionId: string, link = MCP_URL) =>
+      service.connectGalleryApp(companyId, { link, authMode: "oauth", reconnectConnectionId: connectionId }, actor);
+    const row = async (connectionId: string) =>
+      (await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId)))[0]!;
+    const grantRows = (connectionId: string) =>
+      db.select().from(connectionGrants).where(eq(connectionGrants.connectionId, connectionId));
+
+    async function signedInConnection(
+      fixture: ReturnType<typeof installMcpOAuthFixture>,
+      setup: Partial<Parameters<ReturnType<typeof toolAccessService>["connectGalleryApp"]>[1]> = {},
+    ) {
+      const company = await createCompany(db);
+      const service = toolAccessService(db);
+      const { connectionId } = await service.connectGalleryApp(company.id, { link: MCP_URL, name: "Fixture reconnect", ...setup }, actor);
+      const startSignIn = () => service.startOAuth(company.id, connectionId, {
+        redirectUri: REDIRECT_URI, actor, ...(setup.grantKind === "user" ? { subjectUserId: actor.actorId } : {}),
+      });
+      const signIn = async () => {
+        const start = await startSignIn();
+        return service.completeOAuthCallback({
+          state: new URL(start.authorizationUrl).searchParams.get("state")!,
+          code: fixture.issueAuthorizationCode(start.authorizationUrl), iss: ISSUER, redirectUri: REDIRECT_URI, actor,
+        });
+      };
+      await signIn();
+      const saved = await row(connectionId);
+      const config = { ...saved.config, headerPolicy };
+      await db.update(toolConnections).set({ config, transportConfig: config }).where(eq(toolConnections.id, connectionId));
+      return { company, service, connectionId, startSignIn, signIn };
+    }
+
+    it("keeps the registered client and the header policy when an expired sign-in is renewed", async () => {
+      const fixture = installMcpOAuthFixture({ auth: "oauth" });
+      const { company, service, connectionId, signIn } = await signedInConnection(fixture);
+      await db.update(toolConnections).set({ healthStatus: "error" }).where(eq(toolConnections.id, connectionId));
+      await db.update(connectionGrants).set({ status: "needs_reauthorization" }).where(eq(connectionGrants.connectionId, connectionId));
+      const before = await row(connectionId);
+      const clientOf = (connection: typeof before) => Object.fromEntries(
+        Object.entries(connection.config.oauth as Record<string, unknown>).filter(([key]) => key.startsWith("client")),
+      );
+
+      const reconnected = await reconnect(service, company.id, connectionId);
+      expect(reconnected).toMatchObject({ connectionId, auth: { kind: "oauth", issuer: ISSUER, resource: MCP_URL } });
+      const completed = await signIn();
+
+      expect(fixture.requestsTo("/register")).toHaveLength(1);
+      expect(completed.connection).toMatchObject({ status: "active", enabled: true, healthStatus: "ok" });
+      expect(await grantRows(connectionId)).toEqual([expect.objectContaining({ kind: "organization", status: "active" })]);
+      const after = await row(connectionId);
+      expect(clientOf(after)).toEqual(clientOf(before));
+      expect(after.config.headerPolicy).toEqual(headerPolicy);
+      expect(after.transportConfig.headerPolicy).toEqual(headerPolicy);
+    });
+
+    it.each([
+      { grantKind: "organization", outcome: "denied" },
+      { grantKind: "organization", outcome: "abandoned" },
+      { grantKind: "user", outcome: "denied" },
+    ] as const)("leaves the working $grantKind connection untouched when the new sign-in is $outcome", async ({ grantKind, outcome }) => {
+      const fixture = installMcpOAuthFixture({ auth: "oauth" });
+      const { company, service, connectionId, startSignIn } = await signedInConnection(fixture, { grantKind });
+      const before = await row(connectionId);
+      const grantsBefore = await grantRows(connectionId);
+
+      await reconnect(service, company.id, connectionId);
+      const start = await startSignIn();
+      if (outcome === "denied") {
+        await expect(service.completeOAuthCallback({
+          state: new URL(start.authorizationUrl).searchParams.get("state")!, error: "access_denied", redirectUri: REDIRECT_URI, actor,
+        })).rejects.toMatchObject({ details: { code: "oauth_authorization_denied" } });
+      }
+
+      expect(await row(connectionId)).toMatchObject({
+        status: "active", enabled: true,
+        credentialRefs: before.credentialRefs, credentialSecretRefs: before.credentialSecretRefs,
+      });
+      expect(await grantRows(connectionId)).toEqual(grantsBefore);
+      await expect(service.checkHealth(connectionId, actor)).resolves.toMatchObject({ connection: { healthStatus: "ok" } });
+    });
+
+    it("keeps a confidential client together with its secret on an unfinished connection", async () => {
+      const fixture = installMcpOAuthFixture({
+        auth: "oauth", tokenEndpointAuthMethods: ["client_secret_basic"], registrationClientSecret: "fixture-client-secret",
+      });
+      const { company, service, connectionId, signIn } = await signedInConnection(fixture);
+      // The state an interrupted sign-in left behind before reconnects kept the connection live.
+      await db.update(toolConnections).set({ status: "draft", enabled: false }).where(eq(toolConnections.id, connectionId));
+
+      await reconnect(service, company.id, connectionId);
+      expect(await row(connectionId)).toMatchObject({ status: "draft", config: { headerPolicy } });
+      await signIn();
+
+      expect(fixture.requestsTo("/register")).toHaveLength(1);
+      expect(fixture.requestsTo("/token").at(-1)!.headers.authorization)
+        .toBe(`Basic ${Buffer.from("fixture-dcr-client:fixture-client-secret").toString("base64")}`);
+      expect(await row(connectionId)).toMatchObject({ status: "active", enabled: true, config: { headerPolicy } });
+    });
+
+    it("keeps the saved secret of an operator's client when only its ID is sent again", async () => {
+      const fixture = installMcpOAuthFixture({ auth: "oauth", dcr: false, tokenEndpointAuthMethods: ["client_secret_basic"] });
+      const { company, service, connectionId, signIn } = await signedInConnection(fixture, {
+        authMode: "oauth", oauthClient: { clientId: "operator-client", clientSecret: "operator-secret" },
+      });
+      await db.update(toolConnections).set({ status: "draft", enabled: false }).where(eq(toolConnections.id, connectionId));
+
+      await service.connectGalleryApp(company.id, {
+        link: MCP_URL, authMode: "oauth", oauthClient: { clientId: "operator-client" }, reconnectConnectionId: connectionId,
+      }, actor);
+      await signIn();
+
+      expect(fixture.requestsTo("/token").at(-1)!.headers.authorization)
+        .toBe(`Basic ${Buffer.from("operator-client:operator-secret").toString("base64")}`);
+      expect((await row(connectionId)).config.oauth).toMatchObject({ clientId: "operator-client", clientRegistrationSource: "manual", clientIssuer: ISSUER });
+    });
+
+    it("asks for the scopes the server advertises now, with the same client", async () => {
+      const { company, service, connectionId, startSignIn } = await signedInConnection(installMcpOAuthFixture({ auth: "oauth" }));
+      const extended = installMcpOAuthFixture({ auth: "oauth", scopes: ["mcp:read", "mcp:write", "mcp:admin"] });
+
+      await reconnect(service, company.id, connectionId);
+      const start = await startSignIn();
+
+      expect(new URL(start.authorizationUrl).searchParams.get("scope")).toBe("mcp:read mcp:write mcp:admin");
+      expect(extended.requestsTo("/register")).toHaveLength(0);
+    });
+
+    it("registers a new client when the authorization server changed", async () => {
+      const { company, service, connectionId } = await signedInConnection(installMcpOAuthFixture({ auth: "oauth" }));
+      const issuer = `${MCP_ORIGIN}/tenant/other`;
+      const moved = installMcpOAuthFixture({ auth: "oauth", issuer });
+
+      await reconnect(service, company.id, connectionId);
+      const start = await service.startOAuth(company.id, connectionId, { redirectUri: REDIRECT_URI, actor });
+
+      expect(start).toMatchObject({ issuer, registrationSource: "dcr" });
+      expect(moved.requestsTo("/register")).toHaveLength(1);
+      expect((await row(connectionId)).config).toMatchObject({ headerPolicy, oauth: { clientIssuer: issuer } });
+    });
+
+    it("registers a new client and drops the header policy for a different address", async () => {
+      const { company, service, connectionId } = await signedInConnection(installMcpOAuthFixture({ auth: "oauth" }));
+      const mcpUrl = `${MCP_ORIGIN}/other/mcp`;
+      const moved = installMcpOAuthFixture({ auth: "oauth", mcpUrl });
+
+      await reconnect(service, company.id, connectionId, mcpUrl);
+      const start = await service.startOAuth(company.id, connectionId, { redirectUri: REDIRECT_URI, actor });
+
+      expect(start).toMatchObject({ resource: mcpUrl, registrationSource: "dcr" });
+      expect(moved.requestsTo("/register")).toHaveLength(1);
+      const { config } = await row(connectionId);
+      expect(config).toMatchObject({ url: mcpUrl, oauth: { clientResource: mcpUrl } });
+      expect(config).not.toHaveProperty("headerPolicy");
+    });
   });
 
   it("re-registers rather than reusing a client bound to a different callback", async () => {
