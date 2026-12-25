@@ -194,6 +194,24 @@ URL, the callback URI, and the company. If any of those change:
 
 Credentials are never reused across issuers or across companies.
 
+### Reconnecting a saved connection
+
+Reconnecting at the same address (origin and path) continues the same setup. It
+keeps the OAuth client and the header policy saved on the connection, because
+the provider may have granted access to exactly that client. Paperclip still
+discovers the server again: a new issuer, resource, or callback follows the
+client-binding rules above. A different address keeps neither.
+
+An active connection stays in use while the operator signs in again. Its status,
+credentials, and agent access change only when the callback succeeds, so
+declining or closing the provider's page leaves it as it was. If the server now
+names other endpoints or scopes, or cannot be checked, the reconnect goes through
+the full setup and the connection stays a draft until sign-in succeeds.
+
+A Paperclip-minted client whose secret expired or was deleted with the connection
+is registered again. If the authorization server itself forgot the client, add
+the server as a new connection.
+
 ### Endpoint addresses are validated before they are used
 
 Every OAuth endpoint address is chosen by the remote server — in discovered
