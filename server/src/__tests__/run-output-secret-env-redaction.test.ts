@@ -91,4 +91,32 @@ describe("secret-bound environment values in a local run", () => {
       await drainHeartbeatRunsToQuiescence(db, heartbeat);
     }
   }, 60_000);
+
+  it("masks credentials from the server environment that no agent binding declares", async () => {
+    const inherited = `sk-or-synthetic-${randomUUID()}`;
+    const password = `pw-${randomUUID()}`;
+    vi.stubEnv("OPENROUTER_API_KEY", inherited);
+    vi.stubEnv("DATABASE_URL", `postgres://paperclip:${password}@db:5432/paperclip`);
+    const [agent] = await db.insert(agents).values({ companyId, name: randomUUID(), role: "engineer", adapterType: "process",
+      adapterConfig: { command: process.execPath, cwd: directory, env: { FOUND: password },
+        args: ["-e", "console.log('KEY='+process.env.OPENROUTER_API_KEY);console.log('PW='+process.env.FOUND);console.log('PATH_SET='+Boolean(process.env.PATH));"],
+      } }).returning();
+    const heartbeat = heartbeatService(db);
+    try {
+      const run = await heartbeat.invoke(agent!.id, "on_demand", {}, "manual");
+      await drainHeartbeatRunsToQuiescence(db, heartbeat);
+      const finished = await heartbeat.getRun(run!.id);
+      expect(finished?.status, JSON.stringify(finished)).toBe("succeeded");
+      const log = (await heartbeat.readLog(run!.id)).content;
+      for (const stored of [log, JSON.stringify(finished), JSON.stringify(await heartbeat.listEvents(run!.id))]) {
+        expect(stored).not.toContain(inherited);
+        expect(stored).not.toContain(password);
+      }
+      expect(log).toContain("KEY=***REDACTED***");
+      expect(log).toContain("PW=***REDACTED***");
+      expect(log).toContain("PATH_SET=true");
+    } finally {
+      await drainHeartbeatRunsToQuiescence(db, heartbeat);
+    }
+  }, 60_000);
 });
