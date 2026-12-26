@@ -1914,12 +1914,6 @@ export interface IssueListOptions {
   /** Internal to `listBlockerAttentionRoots`: return `IssueBlockerAttentionRoot` rows. */
   rows?: "blocker_attention_roots";
   /**
-   * Skip the correlated `displayStatus` subqueries when the caller drops `displayStatus`
-   * from its output (such as `toCompactIssue`). Callers that read `displayStatus` must
-   * leave this unset, because rows return `issues.status` as a placeholder.
-   */
-  omitDisplayStatus?: boolean;
-  /**
    * Invoked once the base page rows are fetched and ordered, before Wave 3
    * enrichment queries start. Lets company-scoped route callers overlap
    * independent downstream reads (e.g. interruptions/handoff/recovery) with
@@ -8498,9 +8492,6 @@ export function issueService(db: Db) {
         ...issueListSelect,
         description: filters?.listProjection ? sql<string | null>`NULL` : issueListSelect.description,
         descriptionTruncated: filters?.listProjection ? sql<boolean>`false` : issueListSelect.descriptionTruncated,
-        displayStatus: options?.omitDisplayStatus
-          ? sql<IssueDisplayStatus>`${issues.status}`
-          : issueListSelect.displayStatus,
       };
       const orderBy = [
         ...(filters?.oneChildPerParent ? [asc(issues.parentId)] : []),
