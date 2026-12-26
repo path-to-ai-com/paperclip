@@ -208,6 +208,15 @@ declining or closing the provider's page leaves it as it was. If the server now
 names other endpoints or scopes, or cannot be checked, the reconnect goes through
 the full setup and the connection stays a draft until sign-in succeeds.
 
+A successful sign-in also clears a token renewal that never finished, for example
+because the server restarted in the middle of it. On a shared connection only the
+company's sign-in counts, so a sign-in the same person once made for themselves
+is neither checked nor used in its place.
+
+A connection card on a task that names one connection offers that connection even
+while it is a draft, for example after the provider rejected a renewal, and opens
+its setup directly.
+
 A Paperclip-minted client whose secret expired or was deleted with the connection
 is registered again. If the authorization server itself forgot the client, add
 the server as a new connection.

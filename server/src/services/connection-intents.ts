@@ -7,6 +7,7 @@ import { updateAgentConfigurationInTransaction } from "./agent-configuration-tra
 import { emailChannelService } from "./email-channels.js";
 import { emailConnectionService } from "./email-connections.js";
 import { grantConnectionAgentTools } from "./connection-agent-access.js";
+import { usesCompanySignIn } from "./tool-access/connections/organization-grant.js";
 import { agentService } from "./agents.js";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -109,6 +110,11 @@ export function savedChatSetupPath(prefix: string, endpoint: { id: string; provi
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type DiscoveryGrant = Pick<typeof connectionGrants.$inferSelect, "kind" | "status" | "subjectUserId" | "subjectAgentId">;
 type DiscoveryCatalogEntry = Pick<typeof toolCatalogEntries.$inferSelect, "toolName" | "description" | "lastSeenAt">;
+
+// Discovery and new requests see signed-in connections only. The card's own setup may also open
+// one whose sign-in expired, because renewing that sign-in is what the card is for.
+const SIGNED_IN_GRANT_STATUSES: readonly string[] = ["active"];
+const REPAIRABLE_GRANT_STATUSES: readonly string[] = ["active", "needs_reauthorization"];
 
 function grantMatchesAudience(grant: DiscoveryGrant, userId: string, agentId: string) {
   return grant.kind === "organization" || (grant.kind === "user" && grant.subjectUserId === userId)
@@ -445,7 +451,7 @@ export function connectionIntentService(db: Db) {
       return active.length === 1 ? usable(active[0]!.connection) : null;
     }
 
-    const personal = grantsByConnection.flatMap(({ connection, grants }) => grants
+    const personal = grantsByConnection.flatMap(({ connection, grants }) => usesCompanySignIn(connection) ? [] : grants
       .filter((grant) => grant.kind === "user" && grant.subjectUserId === input.responsibleUserId)
       .map((grant) => ({ connection, grant })));
     if (personal.length > 0) {
@@ -540,7 +546,7 @@ export function connectionIntentService(db: Db) {
   async function resolveService(service: string, companyId: string, userId: string, agentId: string, purpose?: "ai" | "channel", discovery?: {
     settings: Awaited<ReturnType<ReturnType<typeof instanceSettingsService>["getExperimental"]>>;
     configured?: { connection: ToolConnection; application?: ToolApplication; grants: DiscoveryGrant[] };
-  }) {
+  }, grantStatuses = SIGNED_IN_GRANT_STATUSES) {
     if (!service.startsWith("connection:")) {
       const app = getAppStoreDefinition(purpose === "ai" ? aiConnectionCatalogSlug(service) : service);
       if (!app) throw notFound("Connection service was not found");
@@ -570,7 +576,7 @@ export function connectionIntentService(db: Db) {
     const connection = configured?.connection ?? await access.getConnection(id, companyId);
     if (connection.connectionPurpose === "ai" && purpose !== "ai") throw notFound("AI authentication is not a tool connection");
     const grants = configured?.grants ?? (await access.listConnectionGrants(id, companyId)).grants;
-    if (connection.status === "archived" || !grants.some(grant => grant.status === "active" && grantMatchesAudience(grant, userId, agentId))) {
+    if (connection.status === "archived" || !grants.some(grant => grantStatuses.includes(grant.status) && grantMatchesAudience(grant, userId, agentId))) {
       throw notFound("Configured connection was not found");
     }
     const application = configured?.application ?? await access.getApplication(connection.applicationId, companyId);
@@ -1208,7 +1214,7 @@ export function connectionIntentService(db: Db) {
           }) },
       };
     }
-    const app = await resolveService(payload.serviceSlug, loaded.issue.companyId, loaded.interaction.addresseeUserId!, payload.requestingAgentId, payload.purpose);
+    const app = await resolveService(payload.serviceSlug, loaded.issue.companyId, loaded.interaction.addresseeUserId!, payload.requestingAgentId, payload.purpose, undefined, REPAIRABLE_GRANT_STATUSES);
     if (payload.purpose === "channel") {
       const [saved] = await db.select().from(toolConnections).where(and(
         eq(toolConnections.companyId, loaded.issue.companyId),
@@ -1265,16 +1271,19 @@ export function connectionIntentService(db: Db) {
     const selectedAiGrant = selectedAiAccount
       ? (await access.listConnectionGrants(selectedAiAccount.id, loaded.issue.companyId)).grants.find(grant => grant.id === selectedAiAccount.grantId)
       : undefined;
+    // A request that names one connection is also how its unfinished sign-in is repaired. Hiding
+    // the draft would make setup create a second connection next to it.
+    const namesOneConnection = app.slug.startsWith("connection:");
+    const offeredGrantStatuses = namesOneConnection ? REPAIRABLE_GRANT_STATUSES : SIGNED_IN_GRANT_STATUSES;
     const matchingConnections = inventory.connections.filter((connection) =>
       sourceSlugForConnection(connection, inventory.applicationsById) === app.slug
-      && connection.status === "active"
-      && connection.enabled
+      && ((connection.status === "active" && connection.enabled) || (namesOneConnection && connection.status === "draft"))
     );
     const existingConnections = (await Promise.all(matchingConnections.map(async (connection) => {
       if (managed) return connection.id === usableAiConnection?.id ? connection : null;
       const { grants } = await access.listConnectionGrants(connection.id, loaded.issue.companyId);
       const eligible = grants.some((grant) =>
-        grant.status === "active"
+        offeredGrantStatuses.includes(grant.status)
         && (grant.kind === "organization" || grant.subjectUserId === loaded.interaction.addresseeUserId
           || (grant.kind === "agent" && grant.subjectAgentId === payload.requestingAgentId))
       );
@@ -1449,11 +1458,11 @@ export function connectionIntentService(db: Db) {
         selectedConnection.id,
         loaded.issue.companyId,
       );
-      const pendingPersonalGrant = grants.find((grant) =>
+      const activePersonalGrant = () => usesCompanySignIn(selectedConnection) ? undefined : grants.find((grant) =>
         grant.kind === "user" && grant.status === "active" && grant.subjectUserId === userId
       );
       const sharedSetup = Boolean(setupAccess && selectedConnection.credentialPolicy === "shared");
-      if (!payload.accessRequest && selectedConnection.authKind === "oauth" && (pendingPersonalGrant || sharedSetup)) {
+      if (!payload.accessRequest && selectedConnection.authKind === "oauth" && (activePersonalGrant() || sharedSetup)) {
         // txAccess is bound to the outer transaction. Its internal transactions
         // become savepoints, so activation, credential bindings, and the
         // requesting agent's access roll back with any later failure.
@@ -1474,9 +1483,7 @@ export function connectionIntentService(db: Db) {
           loaded.issue.companyId,
         ));
       }
-      const personalGrant = grants.find((grant) =>
-        grant.kind === "user" && grant.status === "active" && grant.subjectUserId === userId
-      );
+      const personalGrant = activePersonalGrant();
       const organizationGrant = grants.find((grant) =>
         grant.kind === "organization" && grant.status === "active"
       );

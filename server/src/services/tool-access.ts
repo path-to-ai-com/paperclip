@@ -3109,6 +3109,7 @@ export function toolAccessService(
       try {
         health = await checkConnectionHealth(connectionRow.id, actor, {
           allowUnauthenticatedProbe: unauthenticatedPersonalProbe,
+          companyIdentityOnly: genericAuthKind === "oauth" && !personalIdentityUserId && !dedicatedAgentId,
         });
       } catch (error) {
         const healthFailureCode =

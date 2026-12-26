@@ -579,6 +579,32 @@ describe("ConnectionSetupFlow — generic MCP OAuth recovery and draft resume", 
     expect(checkButton.disabled).toBe(false);
   });
 
+  it.each([
+    { status: "active", enabled: true, choice: true },
+    { status: "draft", enabled: false, choice: false },
+  ] as const)("opens a task's named $status connection with the choice to use it as is: $choice", async ({ status, enabled, choice }) => {
+    const saved = { ...draftConnection("conn-named-1"), status, enabled };
+    fixture.listApplications.mockResolvedValue({ applications: [{ id: saved.applicationId, applicationKey: `app-gallery:link:${saved.id}`, name: saved.name }] });
+    fixture.listConnections.mockResolvedValue({ connections: [saved] });
+    fixture.getConnection.mockResolvedValue(saved);
+    fixture.connectApp.mockResolvedValue(oauthConnectResult(saved.id));
+    fixture.startOAuth.mockImplementation(() => new Promise(() => undefined));
+    const named = { id: saved.id, applicationId: saved.applicationId, name: saved.name, status, enabled };
+
+    await renderFlow({ host: "dialog", interactionId: "card-1", requiredAgentId: "agent-1", configuredConnection: named, existingConnections: [named], onUseExisting: vi.fn() });
+
+    expect(Boolean(container.querySelector('[data-testid="connection-existing-choice"]'))).toBe(choice);
+    if (choice) {
+      await act(async () => { findButton("Review connection setup").click(); });
+      await settle();
+    }
+    await act(async () => { findButton("Check link").click(); });
+    await settle();
+
+    // Both ways repair the named connection instead of creating a second one.
+    expect(fixture.connectApp).toHaveBeenCalledWith("company-1", expect.objectContaining({ link: DREAMDATA_URL, reconnectConnectionId: saved.id }));
+  });
+
   it("preserves existing agent installs and passes preserveExistingAccess when changing sign-in method on an active custom MCP connection", async () => {
     fixture.search = "byo=1&reconnect=conn-active-1&editAuth=1";
     const activeConnection = {
