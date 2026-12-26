@@ -947,8 +947,10 @@ function StandardConnectionSetupFlow({
   }, [cancelOAuthLookup, oauthLookupScope]);
   useEffect(() => () => { cancelOAuthLookup(); }, [cancelOAuthLookup]);
 
+  // A named connection that is not ready can only be repaired, so there is nothing to choose.
   const [showConnectionChoice, setShowConnectionChoice] = useState(
-    existingConnections.length > 0 && Boolean(onUseExisting),
+    existingConnections.length > 0 && Boolean(onUseExisting)
+      && (!configuredConnection || (configuredConnection.status === "active" && configuredConnection.enabled)),
   );
   const [existingConnectionPendingId, setExistingConnectionPendingId] = useState<string | null>(null);
   const [existingConnectionError, setExistingConnectionError] = useState<string | null>(null);

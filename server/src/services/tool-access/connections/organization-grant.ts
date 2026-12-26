@@ -2,8 +2,24 @@ import type { ToolAccessMutationDb } from "../types.js";
 import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { connectionGrants, toolConnections } from "@paperclipai/db";
+import type { ToolConnection } from "@paperclipai/shared";
 import { RAILWAY_SSH_SECRET_PATH } from "../../railway-ssh.js";
 import { isRailwayConnection } from "../../railway.js";
+import { withoutOAuthGrantRefreshLease } from "../oauth/refresh-leases.js";
+
+/**
+ * True once a shared connection holds the company's own OAuth sign-in. Agents then run on the
+ * organization grant alone, so an earlier personal sign-in on the same connection, active or
+ * revoked, must not be checked, finalized, or delegated in its place. GitHub is the exception:
+ * its identity selection prefers a person's own grant whatever the connection's policy says.
+ */
+export function usesCompanySignIn(
+  connection: Pick<ToolConnection, "authKind" | "credentialPolicy" | "credentialSecretRefs" | "config" | "transportConfig">,
+): boolean {
+  return connection.authKind === "oauth" && connection.credentialPolicy === "shared"
+    && connection.config?.sourceTemplateKey !== "github" && connection.transportConfig?.sourceTemplateKey !== "github"
+    && connection.credentialSecretRefs.some((ref) => ref.configPath === "oauth.access_token");
+}
 
 export function createOrganizationGrantStore(db: Db) {
   async function ensureDefaultOrganizationGrant(
@@ -21,7 +37,9 @@ export function createOrganizationGrantStore(db: Db) {
      *
      * Scope provenance includes its consent timestamp. The shared grant takes its credential lifecycle from the
      * connection, and writing `accessTokenExpiresAt` here would make an expired connection
-     * look fresh to the refresh-due check and skip the reconnect prompt.
+     * look fresh to the refresh-due check and skip the reconnect prompt. The expiry and the
+     * refresh lease an earlier renewal left on the grant describe the replaced tokens, so a
+     * completed authorization drops both.
      */
     oauthProvenance?: {
       scopes: string[];
@@ -32,20 +50,22 @@ export function createOrganizationGrantStore(db: Db) {
   ) {
     const providerTenantWithOauth = (
       current: (typeof connectionGrants.$inferSelect)["providerTenant"],
-    ) =>
-      oauthProvenance
-        ? {
-            ...(current ?? {}),
-            oauth: {
-              ...(current?.oauth ?? {}),
-              scopes: oauthProvenance.scopes,
-              scopeSource: oauthProvenance.scopeSource,
-              unrequestedScopes: oauthProvenance.unrequestedScopes,
-              requestedScopes: oauthProvenance.requestedScopes,
-              consentedAt: new Date().toISOString(),
-            },
-          }
-        : current;
+    ) => {
+      if (!oauthProvenance) return current;
+      const { accessTokenExpiresAt: _replacedExpiry, ...retainedOauth } =
+        withoutOAuthGrantRefreshLease({ ...current?.oauth });
+      return {
+        ...(current ?? {}),
+        oauth: {
+          ...retainedOauth,
+          scopes: oauthProvenance.scopes,
+          scopeSource: oauthProvenance.scopeSource,
+          unrequestedScopes: oauthProvenance.unrequestedScopes,
+          requestedScopes: oauthProvenance.requestedScopes,
+          consentedAt: new Date().toISOString(),
+        },
+      };
+    };
     const [existing] = await dbClient
       .select()
       .from(connectionGrants)

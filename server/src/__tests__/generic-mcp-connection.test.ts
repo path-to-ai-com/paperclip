@@ -15,6 +15,7 @@ import {
   authUsers,
   companies,
   companyMemberships,
+  connectionGrantDelegations,
   connectionGrants,
   companySecretBindings,
   companySecrets,
@@ -41,6 +42,7 @@ import {
   toolProfileEntries,
   toolProfiles,
   toolRuntimeSlots,
+  userSecretDefinitions,
 } from "@paperclipai/db";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { APP_DEFINITIONS, MCP_CONFIG_HELP_PROMPT, createToolConnectionSchema } from "@paperclipai/shared";
@@ -53,6 +55,7 @@ import { forgetRemoteToolListCache } from "../services/tool-access/catalog/disco
 import { instanceSettingsService } from "../services/instance-settings.js";
 import * as instanceSettingsModule from "../services/instance-settings.js";
 import { connectionIntentService } from "../services/connection-intents.js";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 import { assignedToolName } from "../services/native-runtime/assigned-mcp-tools.js";
 import { listCompanyProviderToolIcons } from "../services/tool-access/catalog/icons.js";
@@ -3256,11 +3259,11 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
       const startSignIn = () => service.startOAuth(company.id, connectionId, {
         redirectUri: REDIRECT_URI, actor, ...(setup.grantKind === "user" ? { subjectUserId: actor.actorId } : {}),
       });
-      const signIn = async () => {
+      const signIn = async (server = fixture) => {
         const start = await startSignIn();
         return service.completeOAuthCallback({
           state: new URL(start.authorizationUrl).searchParams.get("state")!,
-          code: fixture.issueAuthorizationCode(start.authorizationUrl), iss: ISSUER, redirectUri: REDIRECT_URI, actor,
+          code: server.issueAuthorizationCode(start.authorizationUrl), iss: ISSUER, redirectUri: REDIRECT_URI, actor,
         });
       };
       await signIn();
@@ -3317,6 +3320,122 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
       });
       expect(await grantRows(connectionId)).toEqual(grantsBefore);
       await expect(service.checkHealth(connectionId, actor)).resolves.toMatchObject({ connection: { healthStatus: "ok" } });
+    });
+
+    const interruptedRenewal = {
+      accessTokenExpiresAt: "2026-01-01T00:00:00.000Z",
+      refreshLease: { id: "interrupted-renewal", expiresAt: "2026-01-01T00:02:00.000Z" },
+    };
+    const editGrantOauth = async (connectionId: string, change: Record<string, unknown>) => {
+      const [grant] = await grantRows(connectionId);
+      const providerTenant = { ...grant!.providerTenant, oauth: { ...grant!.providerTenant?.oauth, ...change } };
+      await db.update(connectionGrants).set({ providerTenant: providerTenant as typeof grant.providerTenant }).where(eq(connectionGrants.id, grant!.id));
+    };
+
+    /** Lets the provider refuse the next renewal, which returns the connection to a draft. */
+    const rejectRenewal = async (service: ReturnType<typeof toolAccessService>, connectionId: string) => {
+      installMcpOAuthFixture({ auth: "oauth", tokenFailure: { status: 400, body: { error: "invalid_grant" } } });
+      await db.update(connectionGrants).set({ providerTenant: { oauth: { accessTokenExpiresAt: interruptedRenewal.accessTokenExpiresAt } } as typeof connectionGrants.$inferInsert.providerTenant })
+        .where(and(eq(connectionGrants.connectionId, connectionId), eq(connectionGrants.kind, "organization")));
+      await expect(service.checkHealth(connectionId)).rejects.toMatchObject({ details: { code: "oauth_reauthorization_required" } });
+      expect(await row(connectionId)).toMatchObject({ status: "draft", enabled: false });
+    };
+
+    it.each([
+      { grantKind: "organization", status: "active" },
+      { grantKind: "organization", status: "draft" },
+      { grantKind: "user", status: "active" },
+    ] as const)("renews the $grantKind sign-in of a connection that is $status after a renewal was interrupted", async ({ grantKind, status }) => {
+      const fixture = installMcpOAuthFixture({ auth: "oauth" });
+      const { company, service, connectionId, signIn } = await signedInConnection(fixture, { grantKind });
+      await editGrantOauth(connectionId, interruptedRenewal);
+      await expect(service.checkHealth(connectionId)).rejects.toMatchObject({ details: { code: "oauth_refresh_outcome_unknown" } });
+      await db.update(toolConnections).set({ status, enabled: status === "active" }).where(eq(toolConnections.id, connectionId));
+
+      await reconnect(service, company.id, connectionId);
+      const completed = await signIn();
+
+      expect(completed.connection).toMatchObject({ status: "active", healthStatus: "ok" });
+      const [grant] = await grantRows(connectionId);
+      expect(grant).toMatchObject({ kind: grantKind, status: "active" });
+      expect(grant!.providerTenant?.oauth).not.toHaveProperty("refreshLease");
+      // The next renewal is due: it must run instead of stopping at the old, unfinished one.
+      await editGrantOauth(connectionId, { accessTokenExpiresAt: interruptedRenewal.accessTokenExpiresAt });
+      const exchanges = fixture.requestsTo("/token").length;
+      await expect(service.checkHealth(connectionId)).resolves.toMatchObject({ connection: { healthStatus: "ok" } });
+      expect(fixture.requestsTo("/token")).toHaveLength(exchanges + 1);
+    });
+
+    describe("through the connection card on a task", () => {
+      async function requestCard(companyId: string, connectionId: string) {
+        const [agent] = await db.insert(agents).values({ companyId, name: "Agent", role: "general", adapterType: "process" }).returning();
+        await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: actor.actorId, membershipRole: "owner", status: "active" }).onConflictDoNothing();
+        const [issue] = await db.insert(issues).values({ companyId, title: "Needs the connection", status: "in_progress", assigneeAgentId: agent!.id }).returning();
+        const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent!.id, status: "running", responsibleUserId: actor.actorId, contextSnapshot: { issueId: issue!.id } }).returning();
+        return issueThreadInteractionService(db).createConnectionIntent(issue!, {
+          payload: { version: 1, serviceSlug: `connection:${connectionId}`, serviceName: "Fixture reconnect", serviceLogoUrl: null, requestingAgentId: agent!.id, requestingAgentName: "Agent", phase: "requested" },
+          sourceRunId: run!.id, addresseeUserId: actor.actorId, idempotencyKey: randomUUID(),
+        });
+      }
+
+      /** A sign-in the same person made for themselves before the connection was shared with the company. */
+      async function addEarlierPersonalSignIn(companyId: string, connectionId: string, status: "active" | "revoked") {
+        const [definition] = await db.insert(userSecretDefinitions).values({ companyId, key: randomUUID(), name: "Earlier personal sign-in" }).returning();
+        const [secret] = await db.insert(companySecrets).values({
+          companyId, scope: "user", ownerUserId: actor.actorId, userSecretDefinitionId: definition!.id, key: randomUUID(), name: randomUUID(),
+        }).returning();
+        const [grant] = await db.insert(connectionGrants).values({
+          companyId, connectionId, kind: "user", subjectUserId: actor.actorId, status, isDefault: false,
+          credentialSecretRefs: [{ secretId: secret!.id, versionSelector: "latest", configPath: "oauth.access_token", required: true, label: "OAuth access token" }],
+          providerTenant: { oauth: { strategy: "direct_oauth", accessTokenExpiresAt: interruptedRenewal.accessTokenExpiresAt } } as typeof connectionGrants.$inferInsert.providerTenant,
+        }).returning();
+        return grant!;
+      }
+
+      it.each(["active", "revoked"] as const)("completes with the company sign-in when the person has an earlier %s sign-in of their own", async (status) => {
+        const fixture = installMcpOAuthFixture({ auth: "oauth" });
+        const { company, service, connectionId, signIn } = await signedInConnection(fixture);
+        const personal = await addEarlierPersonalSignIn(company.id, connectionId, status);
+        const card = await requestCard(company.id, connectionId);
+        const intents = connectionIntentService(db);
+
+        await reconnect(service, company.id, connectionId);
+        expect((await signIn()).connection).toMatchObject({ status: "active", healthStatus: "ok" });
+        await expect(intents.complete(card.id, connectionId, actor.actorId, { oauthCompletion: true }))
+          .rejects.toThrow("requires connection-management authority");
+        await expect(intents.complete(card.id, connectionId, actor.actorId, { oauthCompletion: true, canManageOrganizationGrant: true }))
+          .resolves.toMatchObject({ status: "accepted", result: { outcome: "connected", connectionId } });
+
+        expect(await row(connectionId)).toMatchObject({ credentialPolicy: "shared", status: "active", healthStatus: "ok" });
+        await expect(db.select().from(connectionGrantDelegations).where(eq(connectionGrantDelegations.grantId, personal.id))).resolves.toEqual([]);
+        await expect(service.checkHealth(connectionId, actor)).resolves.toMatchObject({ connection: { healthStatus: "ok" } });
+      });
+
+      it.each(["active", "revoked"] as const)("repairs the named connection after the provider rejected its renewal, with an earlier %s sign-in of the same person", async (status) => {
+        const { company, service, connectionId, signIn } = await signedInConnection(installMcpOAuthFixture({ auth: "oauth" }));
+        const card = await requestCard(company.id, connectionId);
+        await addEarlierPersonalSignIn(company.id, connectionId, status);
+        await rejectRenewal(service, connectionId);
+        const intents = connectionIntentService(db);
+
+        await expect(intents.setupOptions(card.id)).resolves.toMatchObject({
+          existingConnections: [{ id: connectionId, status: "draft", enabled: false }],
+        });
+        const recovered = installMcpOAuthFixture({ auth: "oauth" });
+        await expect(reconnect(service, company.id, connectionId)).resolves.toMatchObject({ connectionId, auth: { kind: "oauth" } });
+        await signIn(recovered);
+        await expect(intents.complete(card.id, connectionId, actor.actorId, { oauthCompletion: true, canManageOrganizationGrant: true }))
+          .resolves.toMatchObject({ status: "accepted", result: { outcome: "connected", connectionId } });
+        expect(await row(connectionId)).toMatchObject({ status: "active", healthStatus: "ok", config: { headerPolicy } });
+      });
+
+      it("does not offer a connection whose company sign-in was revoked", async () => {
+        const { company, connectionId } = await signedInConnection(installMcpOAuthFixture({ auth: "oauth" }));
+        const card = await requestCard(company.id, connectionId);
+        await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.connectionId, connectionId));
+
+        await expect(connectionIntentService(db).setupOptions(card.id)).rejects.toMatchObject({ status: 404 });
+      });
     });
 
     it("keeps a confidential client together with its secret on an unfinished connection", async () => {

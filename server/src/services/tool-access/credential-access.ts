@@ -13,6 +13,7 @@ import { REMOTE_URL_SECRET_CONFIG_PATH, remoteUrlCredentialMatchesPublicUrl } fr
 import { secretService } from "../secrets.js";
 import { connectionCredentialConfigPath as credentialRefConfigPath, connectionGrantCredentialRef } from "../connection-credentials.js";
 import { agentGrantScope } from "./connections/agent-grant.js";
+import { usesCompanySignIn } from "./connections/organization-grant.js";
 
 import type { ToolAccessAudit } from "./audit.js";
 import type { VercelCredentialService } from "./vercel-credentials.js";
@@ -74,8 +75,9 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
       }
       return grants[0]!;
     }
-    const actorUserId =
-      connectionActorUserId(actor);
+    // The gateway never reads a personal grant for a company sign-in, so a person's check must
+    // not either: it would report on their earlier sign-in instead of the one agents use.
+    const actorUserId = usesCompanySignIn(connection) ? null : connectionActorUserId(actor);
     if (actorUserId) {
       const [personal] = await db
         .select()

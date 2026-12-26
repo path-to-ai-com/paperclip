@@ -187,7 +187,11 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, d
   async function checkConnectionHealth(
     connectionId: string,
     actor?: ActorInfo,
-    options: { allowUnauthenticatedProbe?: boolean } = {},
+    options: {
+      allowUnauthenticatedProbe?: boolean;
+      /** Setup of the company's sign-in: never probe with the operator's own earlier sign-in. */
+      companyIdentityOnly?: boolean;
+    } = {},
   ): Promise<ToolConnectionHealthCheckResult> {
     const connection = await getConnectionRow(connectionId);
     if (connection.connectionPurpose === "ai") return { connection: toConnection(connection), runtimeSlot: null };
@@ -281,7 +285,10 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, d
               ? {}
               : undefined;
         // A health check must reach the server, never a cached tool list.
-        await remoteTools(connection, credentialHeaders, actor, undefined, unavailableServices, { live: true });
+        const credentialActor: ActorInfo | undefined = options.companyIdentityOnly
+          ? { actorType: "system", actorId: "company_sign_in_setup" }
+          : actor;
+        await remoteTools(connection, credentialHeaders, credentialActor, undefined, unavailableServices, { live: true });
       } else if (connection.transport === "local_stdio") {
         await resolveCredentialHeaders(connection);
         await stdioTemplateId(connection.companyId, connection.config);
